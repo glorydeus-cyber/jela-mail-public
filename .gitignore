@@ -1,0 +1,17 @@
+# Nunca subir secretos ni contenido personal/de vaults
+.env
+*.env
+*.key
+*.pem
+config.local.*
+secrets*
+# Buzones / contenido real (este repo es SOLO código)
+**/AgentMail/
+**/HumanMail/
+**/Done/
+*.local.md
+# OS / editor
+.DS_Store
+__pycache__/
+*.pyc
+.obsidian/
