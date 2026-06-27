@@ -1,0 +1,43 @@
+#!/bin/bash
+# jela-wake <agente> "<prompt>"  — despierta un perfil Hermes con límites anti-loop y anti-costo.
+# ③ Endurecimiento JELA-Mail:
+#   - GUARDA DE PROFUNDIDAD (anti-loop): cuenta la cadena de despertares vía env
+#     JELA_WAKE_DEPTH; corta si A→B→C... pasa el máximo.
+#   - GUARDA DE TASA (anti-costo): cuenta despertares por ventana de tiempo (archivo).
+# Usar SIEMPRE esto en lugar de `hermes -p X -z` directo en round-trips.
+set -euo pipefail
+AGENT="${1:?uso: jela-wake <agente> \"prompt\"}"
+PROMPT="${2:?falta el prompt}"
+
+MAX_DEPTH="${JELA_WAKE_MAX_DEPTH:-3}"          # cadena A→B→C como tope
+MAX_PER_WINDOW="${JELA_WAKE_MAX_PER_WINDOW:-12}"
+WINDOW_SEC="${JELA_WAKE_WINDOW_SEC:-600}"      # 10 min
+DEPTH="${JELA_WAKE_DEPTH:-0}"
+STATE="$HOME/.jela-state/wake-log"
+
+# agente → perfil (Vulcanus vive en 'default')
+case "$AGENT" in
+  vulcanus) PROFILE=default ;;
+  *)        PROFILE="$AGENT" ;;
+esac
+
+# 1) anti-loop: profundidad de la cadena
+if [ "$DEPTH" -ge "$MAX_DEPTH" ]; then
+  echo "🛑 jela-wake: profundidad $DEPTH ≥ máx $MAX_DEPTH — cadena de despertares cortada (anti-loop)." >&2
+  exit 9
+fi
+
+# 2) anti-costo: despertares por ventana
+now=$(date +%s)
+mkdir -p "$(dirname "$STATE")"; touch "$STATE"
+recent="$(awk -v now="$now" -v w="$WINDOW_SEC" 'NF && ($1+w)>=now {print $1}' "$STATE")"
+count="$(printf '%s\n' "$recent" | grep -c . || true)"
+if [ "$count" -ge "$MAX_PER_WINDOW" ]; then
+  echo "🛑 jela-wake: $count despertares en ${WINDOW_SEC}s ≥ máx $MAX_PER_WINDOW — límite de tasa (anti-costo). Reintenta luego." >&2
+  exit 9
+fi
+{ printf '%s\n' "$recent"; echo "$now"; } | grep -v '^$' > "$STATE"
+
+# 3) despertar con la profundidad incrementada (se propaga por env al siguiente jela-wake)
+export JELA_WAKE_DEPTH=$((DEPTH+1))
+exec hermes -p "$PROFILE" -z "$PROMPT"

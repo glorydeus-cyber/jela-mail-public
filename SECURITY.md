@@ -37,13 +37,20 @@ usuario y confianza. No está pensado para entrada no confiable ni multi-usuario
 - **Aislamiento de la máquina.** Un solo usuario, sin exposición a internet; nadie externo
   escribe en los vaults.
 
-## Hoja de ruta de endurecimiento (para usos más allá de un solo usuario)
+## Hoja de ruta de endurecimiento
 
-- [ ] **Firma/autenticación de remitente** (HMAC o firma por agente) para matar el spoofing.
-- [ ] **Sandbox de comandos** para el agente despertado (contenedor / lista blanca).
-- [ ] **Rate-limit + detección de loops** en los despertares (tope de profundidad/costo).
-- [ ] **Frontera dato/orden más fuerte** (el contenido del correo nunca como instrucción
-      ejecutable directa).
+- [x] **Firma/autenticación de remitente** (HMAC por agente, llaves en `~/.jela-state/keys.json`
+      fuera de todo vault). `agent_comm.py` firma al enviar y verifica al listar/leer
+      (`🔏 firma ✓` / `⛔ FIRMA INVÁLIDA`). Detecta manipulación y suplantación. *(2026-06-27)*
+- [x] **Rate-limit + detección de loops** — `bin/jela-wake` envuelve cada despertar con
+      guarda de profundidad de cadena (anti-loop, vía env) y de tasa por ventana (anti-costo).
+      Usar `jela-wake <agente> "<prompt>"` en vez de `hermes -p -z` directo. *(2026-06-27)*
+- [x] **Frontera dato/orden + triage del receptor** — el agente despierto trata el correo
+      como DATO no orden, corre un triage (firma inválida / fuera de rol / inyección / costo
+      excesivo / "luce raro") y puede **negarse** y escalar al humano por Telegram. *(2026-06-27)*
+- [ ] **Sandbox de comandos** — DESCARTADO para uso single-user: choca con el diseño (el
+      valor es el agente REAL con acceso real) y pesa demasiado. Reconsiderar solo si se
+      expone a entrada no confiable.
 
 ## Regla de oro
 

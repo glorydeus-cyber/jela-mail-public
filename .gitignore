@@ -15,3 +15,9 @@ secrets*
 __pycache__/
 *.pyc
 .obsidian/
+
+# Estado/llaves de runtime (NUNCA subir)
+keys.json
+*keys.json
+.jela-state/
+wake-log

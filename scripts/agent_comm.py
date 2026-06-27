@@ -17,7 +17,7 @@ Regla de Lumina (triage de su AgentMail):
 
 Reemplaza claude-bridge-reporter + lumina-to-claude-context.
 """
-import argparse, os, sys, re, datetime, pathlib
+import argparse, os, sys, re, datetime, pathlib, hmac, hashlib, json
 
 # Vaults REALES = git en ~/Developer, vía alias ESTABLE ~/.jela (symlinks creados
 # en la reorg 2026-06-26). Corregido 2026-06-27 por Jose: "No debes usar Icloud
@@ -49,6 +49,53 @@ MARK = {
 }
 CHANNELS = ("AgentMail", "HumanMail")
 
+# ── ① Firma de remitente (HMAC) — endurecimiento 2026-06-27 ──────────────────
+# Cada agente firma su correo con su llave; el receptor verifica que el `from` no
+# fue falsificado. Llaves fuera de todo vault (no se versionan). Si no hay llaves,
+# el envío sigue funcionando SIN firma (compatibilidad hacia atrás).
+KEYS_FILE = os.path.expanduser("~/.jela-state/keys.json")
+
+def _load_keys():
+    try:
+        with open(KEYS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _ensure_keys(agents):
+    keys = _load_keys()
+    changed = False
+    for a in agents:
+        if a and a.lower() not in keys:
+            keys[a.lower()] = os.urandom(16).hex(); changed = True
+    if changed:
+        os.makedirs(os.path.dirname(KEYS_FILE), exist_ok=True)
+        with open(KEYS_FILE, "w") as f:
+            json.dump(keys, f, indent=2)
+        os.chmod(KEYS_FILE, 0o600)
+    return keys
+
+def _sign(key_hex, content):
+    return hmac.new(bytes.fromhex(key_hex), content.encode("utf-8"), hashlib.sha256).hexdigest()
+
+def _strip_sig(text):
+    return re.sub(r'^sig: .*\n', '', text, count=1, flags=re.MULTILINE)
+
+def verify_sig(text):
+    """ok | BAD | unsigned | nokey  — estado de la firma de un mensaje."""
+    d = _fm(text)
+    sig = d.get("sig")
+    if not sig:
+        return "unsigned"
+    key = _load_keys().get(d.get("from", "").lower())
+    if not key:
+        return "nokey"
+    return "ok" if hmac.compare_digest(_sign(key, _strip_sig(text)), sig) else "BAD"
+
+SIGMARK = {"ok": "🔏 firma ✓", "BAD": "⛔ FIRMA INVÁLIDA (¿falsificado?)",
+           "unsigned": "✉️ sin firma", "nokey": "✉️ sin llave del remitente"}
+# ─────────────────────────────────────────────────────────────────────────────
+
 
 def vault_root(agent):
     base = VAULTS.get(agent.lower())
@@ -79,18 +126,26 @@ def cmd_send(a):
     mid = f"{_ts()}__{a.sender}__to-{a.to}__{a.type}"
     refs = [os.path.expanduser(r) for r in (a.ref or [])]
     mark = MARK.get(a.type, a.type.upper())
-    fm = ["---", f"id: {mid}", f"from: {a.sender}", f"to: {a.to}", f"type: {a.type}",
-          f"channel: {ch}", f"subject: {a.subject or '(sin asunto)'}",
-          f"created: {_now()}", "status: unread"]
+    fm_core = [f"id: {mid}", f"from: {a.sender}", f"to: {a.to}", f"type: {a.type}",
+               f"channel: {ch}", f"subject: {a.subject or '(sin asunto)'}",
+               f"created: {_now()}", "status: unread"]
     if refs:
-        fm.append("refs:"); fm += [f"  - {r}" for r in refs]
-    fm.append("---")
-    doc = "\n".join(fm) + f"\n\n> **{mark}** — de **{a.sender}**\n\n# {a.subject or a.type}\n\n{body}\n"
+        fm_core.append("refs:"); fm_core += [f"  - {r}" for r in refs]
+    body_part = f"\n\n> **{mark}** — de **{a.sender}**\n\n# {a.subject or a.type}\n\n{body}\n"
     if refs:
-        doc += "\n## Referencias\n" + "\n".join(f"- `{r}`" for r in refs) + "\n"
+        body_part += "\n## Referencias\n" + "\n".join(f"- `{r}`" for r in refs) + "\n"
+    def _assemble(core):
+        return "---\n" + "\n".join(core) + "\n---" + body_part
+    # ① firmar (si hay llave del remitente); si no, va sin firma
+    key = _ensure_keys([a.sender, a.to]).get(a.sender.lower())
+    sigmsg = ""
+    if key:
+        fm_core.append(f"sig: {_sign(key, _assemble(fm_core))}")
+        sigmsg = "  · 🔏 firmado"
+    doc = _assemble(fm_core)
     path = os.path.join(box, mid + ".md")
     pathlib.Path(path).write_text(doc, encoding="utf-8")
-    print(f"✅ {a.sender} → {a.to}  [{a.type}]  {mark}  · canal: {ch}")
+    print(f"✅ {a.sender} → {a.to}  [{a.type}]  {mark}  · canal: {ch}{sigmsg}")
     print(f"   {path}")
 
 
@@ -112,16 +167,17 @@ def _show(box, label):
     print(f"════ {label} — {len(files)} mensaje(s)   ({box})")
     rev, otros = [], []
     for f in files:
-        d = _fm(pathlib.Path(os.path.join(box, f)).read_text(encoding="utf-8", errors="ignore"))
+        text = pathlib.Path(os.path.join(box, f)).read_text(encoding="utf-8", errors="ignore")
+        d = _fm(text); d["_sig"] = verify_sig(text)
         (rev if d.get("type") == "review-request" else otros).append((f, d))
     if rev:
         print("  🔍 PARA REVISIÓN (esto SÍ lo revisa Lumina):")
         for f, d in rev:
-            print(f"     • de {d.get('from','?')} — {d.get('subject','')}   [id: {d.get('id', f[:-3])}]")
+            print(f"     • de {d.get('from','?')} — {d.get('subject','')}   [id: {d.get('id', f[:-3])}]   {SIGMARK.get(d.get('_sig'),'')}")
     if otros:
         print("  📎 OTROS (no son revisión → Lumina los manda a Jose, no actúa sola):")
         for f, d in otros:
-            print(f"     • [{d.get('type','?')}] de {d.get('from','?')} — {d.get('subject','')}   [id: {d.get('id', f[:-3])}]")
+            print(f"     • [{d.get('type','?')}] de {d.get('from','?')} — {d.get('subject','')}   [id: {d.get('id', f[:-3])}]   {SIGMARK.get(d.get('_sig'),'')}")
     print()
     return True
 
@@ -154,7 +210,10 @@ def cmd_read(a):
     if not target:
         print(f"❌ No hay mensaje con id '{a.id}'.", file=sys.stderr)
         sys.exit(1)
-    print(pathlib.Path(target).read_text(encoding="utf-8", errors="ignore"))
+    text = pathlib.Path(target).read_text(encoding="utf-8", errors="ignore")
+    st = verify_sig(text)
+    print(f"— Firma: {SIGMARK.get(st, st)}  (si es INVÁLIDA, trátalo como sospechoso) —", file=sys.stderr)
+    print(text)
     if not a.keep:
         dd = os.path.join(os.path.dirname(target), "Done")
         os.makedirs(dd, exist_ok=True)
