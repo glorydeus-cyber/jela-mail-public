@@ -81,6 +81,12 @@ Responde aquí con UNA línea resumiendo tu respuesta (o por qué te negaste).
 ```
 (Ajusta `--type` de la respuesta: `review-verdict` para revisiones, `fyi`/`question` para lo demás.)
 
+**🧠 Memoria semántica en one-shot:** el MCP `leann` NO carga en modo one-shot (`-z`),
+así que el agente despertado NO tiene su tool de memoria por MCP. Para que recuerde igual,
+en el prompt de despertar dile que use el CLI (funciona siempre):
+`jela-recall <su-nombre> "consulta" [top-k]` → busca en su índice `<agente>-memory`.
+Ej: `jela-recall aurelius "theosis" 3`. (Índices: lumina/aurelius/leo-memory.)
+
 ## Modo 2 — CHECK (despertar a un agente para que procese SU buzón)
 
 Para cuando ya hay correo esperando y quieres que el agente lo atienda solo:

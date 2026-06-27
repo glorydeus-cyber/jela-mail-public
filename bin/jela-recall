@@ -1,0 +1,15 @@
+#!/bin/bash
+# jela-recall <agente> "<consulta>" [top-k]
+# Búsqueda semántica en la memoria LEANN de un agente JELA.
+# Funciona en one-shot (hermes -z) — NO depende de que cargue el MCP.
+# Índices: lumina-memory / aurelius-memory / leo-memory (Memory-Hub).
+# Rutas overridables por env (JELA_LEANN_VENV, JELA_MEMORY_HUB).
+set -euo pipefail
+AGENT="${1:?uso: jela-recall <agente> \"consulta\" [top-k]}"
+QUERY="${2:?falta la consulta}"
+K="${3:-5}"
+LEANN_VENV="${JELA_LEANN_VENV:-$HOME/Developer/Infrastructure/leann/.venv/bin}"
+HUB="${JELA_MEMORY_HUB:-$HOME/Developer/Infrastructure/Memory-Hub}"
+export PATH="$LEANN_VENV:$PATH"
+cd "$HUB"
+exec leann search "${AGENT}-memory" "$QUERY" --top-k "$K" --non-interactive
