@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+jela_mail_hub — el HUB de JELA-Mail (Fase A).
+
+HTTP + SQLite, stdlib PURO (http.server + sqlite3 + hmac). Corre en glorydeus
+(nodo 24/7) sin tocar el venv roto de Hermes. Es la ÚNICA fuente de verdad de los
+buzones: Mac y finca hablan con él por Tailscale.
+
+Gate de seguridad:
+  • bearer token compartido (header X-JELA-Token) — ~/.jela-state/hub-token
+  • allowlist de red: solo localhost + rango Tailscale 100.64.0.0/10
+  • firma HMAC del remitente verificada y registrada por mensaje
+
+Rutas:
+  GET  /health                      → {ok, agents, counts}
+  POST /send   {from,to,type,subject,body,refs,sig,attachments}  → {id, status, sig_status, attachments}
+                                       attachments=[{name,mime,data(b64)[,sha256]}]
+  GET  /inbox?agent=X[&status=unread]                → peek (metadata, NO consume)
+  POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, marca 'read' (PULL)
+  POST /read   {id[,agent]}         → mensaje completo + metadata de adjuntos, lo marca 'done'
+  GET  /attachment?id=<att_id>      → bytes del adjunto (b64), NO consume
+
+Uso:  python jela_mail_hub.py            (bind/puerto desde jela_mail_config)
+"""
+import json, os, sqlite3, sys, datetime, threading, base64, hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import jela_mail_config as C
+import jela_mail_sign as S
+
+_LOCK = threading.Lock()
+
+
+def _db():
+    conn = sqlite3.connect(C.DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""CREATE TABLE IF NOT EXISTS messages(
+        id         TEXT PRIMARY KEY,
+        from_agent TEXT NOT NULL,
+        to_agent   TEXT NOT NULL,
+        mtype      TEXT,
+        subject    TEXT,
+        body       TEXT,
+        refs       TEXT,
+        sig        TEXT,
+        sig_status TEXT,
+        created    TEXT,
+        status     TEXT DEFAULT 'unread'
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
+        id       TEXT PRIMARY KEY,
+        msg_id   TEXT NOT NULL,
+        name     TEXT NOT NULL,
+        mime     TEXT,
+        size     INTEGER,
+        sha256   TEXT,
+        data     BLOB,
+        created  TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_att_msg ON attachments(msg_id)")
+    return conn
+
+
+def _now():
+    return datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _mid(frm, to, mtype):
+    return f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}__{frm}__to-{to}__{mtype}"
+
+
+def _row_meta(r):
+    return {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
+                              "created", "status", "sig_status")}
+
+
+def _att_meta(db, msg_id):
+    """Metadata de adjuntos de un mensaje (SIN los bytes)."""
+    rows = db.execute("SELECT id,name,mime,size,sha256 FROM attachments "
+                      "WHERE msg_id=? ORDER BY name", (msg_id,)).fetchall()
+    return [{k: r[k] for k in ("id", "name", "mime", "size", "sha256")} for r in rows]
+
+
+def _row_full(r, atts=None):
+    d = _row_meta(r)
+    d["body"] = r["body"]
+    d["refs"] = json.loads(r["refs"] or "[]")
+    d["attachments"] = atts or []
+    return d
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "JELAMailHub/A"
+
+    def log_message(self, *a):  # silencio; el server loguea aparte
+        pass
+
+    # ── helpers ──────────────────────────────────────────────────────────────
+    def _client_ip(self):
+        return self.client_address[0] if self.client_address else ""
+
+    def _gate(self):
+        ip = self._client_ip()
+        if not any(ip.startswith(p) for p in C.TAILNET_PREFIXES):
+            self._json(403, {"error": f"IP fuera de tailnet: {ip}"}); return False
+        if self.headers.get("X-JELA-Token", "") != TOKEN:
+            self._json(401, {"error": "token inválido"}); return False
+        return True
+
+    def _json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    # ── GET ────────────────────────────────────────────────────────────────
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/health":
+            with _LOCK, _db() as db:
+                rows = db.execute("SELECT to_agent,COUNT(*) c FROM messages "
+                                  "WHERE status='unread' GROUP BY to_agent").fetchall()
+            return self._json(200, {"ok": True, "agents": C.AGENTS,
+                                    "unread": {r["to_agent"]: r["c"] for r in rows}})
+        if not self._gate():
+            return
+        if u.path == "/inbox":
+            q = parse_qs(u.query)
+            agent = (q.get("agent", [""])[0] or "").lower()
+            status = q.get("status", ["unread"])[0]
+            if not agent:
+                return self._json(400, {"error": "falta agent"})
+            with _LOCK, _db() as db:
+                if status == "all":
+                    rows = db.execute("SELECT * FROM messages WHERE to_agent=? "
+                                      "ORDER BY created", (agent,)).fetchall()
+                else:
+                    rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status=? "
+                                      "ORDER BY created", (agent, status)).fetchall()
+            return self._json(200, {"agent": agent, "count": len(rows),
+                                    "messages": [_row_meta(r) for r in rows]})
+        if u.path == "/attachment":
+            q = parse_qs(u.query)
+            aid = (q.get("id", [""])[0] or "")
+            if not aid:
+                return self._json(400, {"error": "falta id"})
+            with _LOCK, _db() as db:
+                r = db.execute("SELECT id,msg_id,name,mime,size,sha256,data "
+                               "FROM attachments WHERE id=?", (aid,)).fetchone()
+            if not r:
+                return self._json(404, {"error": f"sin adjunto id={aid}"})
+            return self._json(200, {"id": r["id"], "msg_id": r["msg_id"], "name": r["name"],
+                                    "mime": r["mime"], "size": r["size"], "sha256": r["sha256"],
+                                    "data": base64.b64encode(r["data"]).decode("ascii")})
+        return self._json(404, {"error": "ruta desconocida"})
+
+    # ── POST ───────────────────────────────────────────────────────────────
+    def do_POST(self):
+        u = urlparse(self.path)
+        if not self._gate():
+            return
+        b = self._body()
+        if u.path == "/send":
+            frm = (b.get("from") or "").lower()
+            to  = (b.get("to") or "").lower()
+            if not frm or not to:
+                return self._json(400, {"error": "faltan from/to"})
+            msg = {"from": frm, "to": to, "type": b.get("type", "fyi"),
+                   "subject": b.get("subject", ""), "body": b.get("body", "")}
+            # ── adjuntos: decodificar, validar tamaño/conteo, recomputar sha256 ──
+            raw_atts = b.get("attachments") or []
+            if not isinstance(raw_atts, list):
+                return self._json(400, {"error": "attachments debe ser lista"})
+            if len(raw_atts) > C.MAX_ATTACH_COUNT:
+                return self._json(400, {"error": f"demasiados adjuntos (max {C.MAX_ATTACH_COUNT})"})
+            cap = int(C.MAX_ATTACH_MB * 1024 * 1024)
+            atts = []
+            for a in raw_atts:
+                name = str(a.get("name") or "").strip()
+                if not name:
+                    return self._json(400, {"error": "adjunto sin name"})
+                try:
+                    data = base64.b64decode(a.get("data", "") or "", validate=True)
+                except Exception:
+                    return self._json(400, {"error": f"adjunto '{name}': data_b64 inválido"})
+                if len(data) > cap:
+                    return self._json(400, {"error": f"adjunto '{name}': {len(data)}B > cap {cap}B"})
+                sha = hashlib.sha256(data).hexdigest()
+                # si el cliente declaró un sha256, exigir que coincida (integridad)
+                decl = a.get("sha256")
+                if decl and decl != sha:
+                    return self._json(400, {"error": f"adjunto '{name}': sha256 no coincide"})
+                atts.append({"name": name, "mime": a.get("mime") or "application/octet-stream",
+                             "size": len(data), "sha256": sha, "_data": data})
+            # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
+            msg["att_digest"] = S.attach_digest(atts)
+            sig = b.get("sig", "")
+            sig_status = S.verify(C.KEYS_FILE, msg, sig)
+            mid = _mid(frm, to, msg["type"])
+            with _LOCK, _db() as db:
+                db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
+                           "body,refs,sig,sig_status,created,status) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
+                           (mid, frm, to, msg["type"], msg["subject"], msg["body"],
+                            json.dumps(b.get("refs", [])), sig, sig_status, _now()))
+                for idx, a in enumerate(atts):
+                    aid = f"{mid}__att{idx}"
+                    db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data,created) "
+                               "VALUES(?,?,?,?,?,?,?,?)",
+                               (aid, mid, a["name"], a["mime"], a["size"], a["sha256"],
+                                a["_data"], _now()))
+                db.commit()
+            return self._json(200, {"id": mid, "status": "unread", "sig_status": sig_status,
+                                    "attachments": len(atts)})
+        if u.path == "/check":
+            agent = (b.get("agent") or "").lower()
+            if not agent:
+                return self._json(400, {"error": "falta agent"})
+            with _LOCK, _db() as db:
+                rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status='unread' "
+                                  "ORDER BY created", (agent,)).fetchall()
+                ids = [r["id"] for r in rows]
+                if ids:
+                    db.executemany("UPDATE messages SET status='read' WHERE id=?",
+                                   [(i,) for i in ids])
+                    db.commit()
+                msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
+            return self._json(200, {"agent": agent, "count": len(rows),
+                                    "messages": msgs})
+        if u.path == "/read":
+            mid = b.get("id", "")
+            if not mid:
+                return self._json(400, {"error": "falta id"})
+            with _LOCK, _db() as db:
+                r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if not r:
+                    return self._json(404, {"error": f"sin mensaje id={mid}"})
+                atts = _att_meta(db, mid)
+                db.execute("UPDATE messages SET status='done' WHERE id=?", (mid,))
+                db.commit()
+            full = _row_full(r, atts); full["status"] = "done"
+            return self._json(200, full)
+        return self._json(404, {"error": "ruta desconocida"})
+
+
+def main():
+    global TOKEN
+    # Windows: la consola es cp1252 y revienta con no-ASCII. Forzar utf-8.
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    os.makedirs(C.STATE_DIR, exist_ok=True)
+    TOKEN = C.read_token()
+    srv = ThreadingHTTPServer((C.HUB_BIND, C.HUB_PORT), Handler)
+    print(f"[JELA-Mail hub] bind={C.HUB_BIND}:{C.HUB_PORT}  db={C.DB_PATH}", flush=True)
+    print(f"    token={C.TOKEN_FILE}  agentes={C.AGENTS}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()
