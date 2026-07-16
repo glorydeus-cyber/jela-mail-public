@@ -22,7 +22,7 @@ Rutas:
 
 Uso:  python jela_mail_hub.py            (bind/puerto desde jela_mail_config)
 """
-import json, os, sqlite3, sys, datetime, threading, base64, hashlib
+import json, os, sqlite3, sys, datetime, threading, base64, hashlib, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -31,6 +31,14 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
+
+# ── visibility timeout + re-entrega acotada ──────────────────────────────────
+# Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
+# considera perdido tras VISIBILITY_TIMEOUT segundos y se re-entrega (vuelve a
+# 'unread') hasta MAX_DELIVERIES veces; luego pasa al estado terminal 'stuck'
+# para evitar reprocesamiento infinito.
+VISIBILITY_TIMEOUT = float(os.environ.get("JELA_MAIL_VISIBILITY_TIMEOUT", "900"))
+MAX_DELIVERIES = int(os.environ.get("JELA_MAIL_MAX_DELIVERIES", "2"))
 
 
 def _db():
@@ -50,6 +58,12 @@ def _db():
         created    TEXT,
         status     TEXT DEFAULT 'unread'
     )""")
+    # ── migración idempotente: columnas del visibility timeout ──
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "claimed_at" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN claimed_at REAL")
+    if "deliveries" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -91,6 +105,33 @@ def _row_full(r, atts=None):
     d["refs"] = json.loads(r["refs"] or "[]")
     d["attachments"] = atts or []
     return d
+
+
+def _reclaim(db, agent=None):
+    """Reclaim perezoso. DEBE llamarse DENTRO de _LOCK, antes de leer.
+
+    Mensajes 'read' con claimed_at vencido (now - claimed_at > VISIBILITY_TIMEOUT):
+      • deliveries <  MAX_DELIVERIES → vuelven a 'unread' (re-entregables).
+      • deliveries >= MAX_DELIVERIES → pasan a 'stuck' (terminal, no re-entrega).
+    Filtra por `agent` si se da (barato). Devuelve (n_reentregados, n_stuck).
+    """
+    cutoff = time.time() - VISIBILITY_TIMEOUT
+    where = "status='read' AND claimed_at IS NOT NULL AND claimed_at < ?"
+    params = [cutoff]
+    if agent:
+        where += " AND to_agent=?"
+        params.append(agent)
+    re_n = db.execute(
+        f"UPDATE messages SET status='unread', claimed_at=NULL "
+        f"WHERE {where} AND deliveries < ?",
+        params + [MAX_DELIVERIES]).rowcount
+    stuck_n = db.execute(
+        f"UPDATE messages SET status='stuck' "
+        f"WHERE {where} AND deliveries >= ?",
+        params + [MAX_DELIVERIES]).rowcount
+    if re_n or stuck_n:
+        db.commit()
+    return re_n, stuck_n
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -146,6 +187,7 @@ class Handler(BaseHTTPRequestHandler):
             if not agent:
                 return self._json(400, {"error": "falta agent"})
             with _LOCK, _db() as db:
+                _reclaim(db, agent)
                 if status == "all":
                     rows = db.execute("SELECT * FROM messages WHERE to_agent=? "
                                       "ORDER BY created", (agent,)).fetchall()
@@ -232,12 +274,16 @@ class Handler(BaseHTTPRequestHandler):
             if not agent:
                 return self._json(400, {"error": "falta agent"})
             with _LOCK, _db() as db:
+                _reclaim(db, agent)
                 rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status='unread' "
                                   "ORDER BY created", (agent,)).fetchall()
                 ids = [r["id"] for r in rows]
                 if ids:
-                    db.executemany("UPDATE messages SET status='read' WHERE id=?",
-                                   [(i,) for i in ids])
+                    now = time.time()
+                    db.executemany(
+                        "UPDATE messages SET status='read', claimed_at=?, "
+                        "deliveries=deliveries+1 WHERE id=?",
+                        [(now, i) for i in ids])
                     db.commit()
                 msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
             return self._json(200, {"agent": agent, "count": len(rows),
@@ -255,6 +301,28 @@ class Handler(BaseHTTPRequestHandler):
                 db.commit()
             full = _row_full(r, atts); full["status"] = "done"
             return self._json(200, full)
+        if u.path == "/ack":
+            # Cierre de lazo en lote: un agente que TERMINÓ marca 'done' sus
+            # mensajes 'read' (o 'unread' re-entregados) para que no se re-entreguen.
+            # Body: {ids:[...]}  y/o  {agent:"x"} (todos sus 'read'/'unread').
+            ids = b.get("ids") or []
+            agent = (b.get("agent") or "").lower()
+            if not ids and not agent:
+                return self._json(400, {"error": "falta ids o agent"})
+            with _LOCK, _db() as db:
+                acked = 0
+                if ids:
+                    acked += db.executemany(
+                        "UPDATE messages SET status='done', claimed_at=NULL "
+                        "WHERE id=? AND status IN ('read','unread')",
+                        [(i,) for i in ids]).rowcount
+                if agent:
+                    acked += db.execute(
+                        "UPDATE messages SET status='done', claimed_at=NULL "
+                        "WHERE to_agent=? AND status IN ('read','unread')",
+                        (agent,)).rowcount
+                db.commit()
+            return self._json(200, {"acked": acked})
         return self._json(404, {"error": "ruta desconocida"})
 
 
