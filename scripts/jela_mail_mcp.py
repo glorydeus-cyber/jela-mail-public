@@ -20,7 +20,17 @@ sys.path.insert(0, _HUB)
 import jela_mail_client as MC  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
-mcp = FastMCP("jela-mail")
+mcp = FastMCP(
+    "jela-mail",
+    instructions=(
+        "JELA-Mail: correo entre agentes vía el hub 24/7 (glorydeus). "
+        "BUZONES VÁLIDOS (roster canónico): lumina, aurelius, leo, vulcanus, "
+        "claude-code, jose, ignis, copiloto. NO existe 'claude' — el buzón de "
+        "Claude Code es 'claude-code'. El hub NO valida destinatarios: un nombre "
+        "fuera del roster crea un buzón fantasma que nadie revisa. Ante la duda, "
+        "confirma el roster vivo con jela_mail_health antes de enviar."
+    ),
+)
 
 
 @mcp.tool()
@@ -34,6 +44,9 @@ def jela_mail_send(sender: str, to: str, subject: str, body: str,
                    type: str = "fyi", refs: list[str] | None = None,
                    attachments: list[str] | None = None) -> dict:
     """Enviar un mensaje a otro agente (Mac o finca). Se firma con la llave del remitente.
+    `to` DEBE ser un buzón del roster: lumina, aurelius, leo, vulcanus, claude-code,
+    jose, ignis, copiloto (NO 'claude'; el de Claude Code es 'claude-code'). El hub no
+    valida: un destinatario fuera del roster crea un buzón fantasma que nadie lee.
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
     instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
