@@ -41,6 +41,21 @@ VISIBILITY_TIMEOUT = float(os.environ.get("JELA_MAIL_VISIBILITY_TIMEOUT", "900")
 MAX_DELIVERIES = int(os.environ.get("JELA_MAIL_MAX_DELIVERIES", "2"))
 
 
+# Ventana de deduplicación de /send: un reenvío idéntico (mismo from/to/type/
+# subject/body/adjuntos) dentro de esta ventana NO crea mensaje nuevo — devuelve
+# el id ya existente ({dup:true}). Hace /send idempotente ante reintentos.
+DEDUP_WINDOW = float(os.environ.get("JELA_MAIL_DEDUP_WINDOW", "600"))
+
+
+def _log(event, **kw):
+    """Log estructurado JSONL a stdout (lo captura el supervisor). El `id` del
+    mensaje ES el correlation ID end-to-end: aparece aquí, en el poller y en el
+    prompt del agente despierto."""
+    kw["ev"] = event
+    kw["ts"] = _now()
+    print(json.dumps(kw, ensure_ascii=False), flush=True)
+
+
 def _db():
     conn = sqlite3.connect(C.DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -64,6 +79,9 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN claimed_at REAL")
     if "deliveries" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0")
+    if "dedup" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN dedup TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dedup ON messages(dedup)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -121,17 +139,39 @@ def _reclaim(db, agent=None):
     if agent:
         where += " AND to_agent=?"
         params.append(agent)
-    re_n = db.execute(
-        f"UPDATE messages SET status='unread', claimed_at=NULL "
-        f"WHERE {where} AND deliveries < ?",
-        params + [MAX_DELIVERIES]).rowcount
-    stuck_n = db.execute(
-        f"UPDATE messages SET status='stuck' "
+    re_ids = [r["id"] for r in db.execute(
+        f"SELECT id FROM messages WHERE {where} AND deliveries < ?",
+        params + [MAX_DELIVERIES]).fetchall()]
+    stuck_rows = db.execute(
+        f"SELECT id,from_agent,to_agent,subject FROM messages "
         f"WHERE {where} AND deliveries >= ?",
-        params + [MAX_DELIVERIES]).rowcount
-    if re_n or stuck_n:
+        params + [MAX_DELIVERIES]).fetchall()
+    if re_ids:
+        db.executemany("UPDATE messages SET status='unread', claimed_at=NULL WHERE id=?",
+                       [(i,) for i in re_ids])
+        _log("reclaim", ids=re_ids)
+    if stuck_rows:
+        db.executemany("UPDATE messages SET status='stuck' WHERE id=?",
+                       [(r["id"],) for r in stuck_rows])
+        _log("stuck", ids=[r["id"] for r in stuck_rows])
+        # dead-letter YA NO es mudo: aviso al buzón de jose. Guardas anti-loop:
+        # nunca avisar sobre mensajes del propio hub, ni sobre mensajes A jose.
+        for r in stuck_rows:
+            if r["from_agent"] == "hub" or r["to_agent"] == "jose":
+                continue
+            nid = _mid("hub", "jose", "system")
+            db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
+                       "body,refs,sig,sig_status,created,status) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
+                       (nid, "hub", "jose", "system",
+                        f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
+                        f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
+                        f"{MAX_DELIVERIES} entregas sin ACK y quedó en 'stuck'. "
+                        f"Revisar al agente '{r['to_agent']}'.",
+                        json.dumps([r["id"]]), "", "unsigned", _now()))
+    if re_ids or stuck_rows:
         db.commit()
-    return re_n, stuck_n
+    return len(re_ids), len(stuck_rows)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -253,13 +293,27 @@ class Handler(BaseHTTPRequestHandler):
             msg["att_digest"] = S.attach_digest(atts)
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
+            dedup = hashlib.sha256("|".join(
+                (frm, to, msg["type"], msg["subject"], msg["body"],
+                 msg["att_digest"] or "")).encode("utf-8")).hexdigest()
             mid = _mid(frm, to, msg["type"])
             with _LOCK, _db() as db:
+                # idempotencia: reenvío idéntico dentro de la ventana → mismo id
+                cutoff = (datetime.datetime.now()
+                          - datetime.timedelta(seconds=DEDUP_WINDOW)).strftime("%Y-%m-%dT%H:%M:%S")
+                prev = db.execute("SELECT id,status,sig_status FROM messages "
+                                  "WHERE dedup=? AND created>=? ORDER BY created DESC",
+                                  (dedup, cutoff)).fetchone()
+                if prev:
+                    _log("send_dup", id=prev["id"], frm=frm, to=to)
+                    return self._json(200, {"id": prev["id"], "status": prev["status"],
+                                            "sig_status": prev["sig_status"],
+                                            "attachments": len(atts), "dup": True})
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
-                           "body,refs,sig,sig_status,created,status) "
-                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
+                           "body,refs,sig,sig_status,created,status,dedup) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?)",
                            (mid, frm, to, msg["type"], msg["subject"], msg["body"],
-                            json.dumps(b.get("refs", [])), sig, sig_status, _now()))
+                            json.dumps(b.get("refs", [])), sig, sig_status, _now(), dedup))
                 for idx, a in enumerate(atts):
                     aid = f"{mid}__att{idx}"
                     db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data,created) "
@@ -267,6 +321,7 @@ class Handler(BaseHTTPRequestHandler):
                                (aid, mid, a["name"], a["mime"], a["size"], a["sha256"],
                                 a["_data"], _now()))
                 db.commit()
+            _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts))
             return self._json(200, {"id": mid, "status": "unread", "sig_status": sig_status,
                                     "attachments": len(atts)})
         if u.path == "/check":
@@ -286,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
                         [(now, i) for i in ids])
                     db.commit()
                 msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
+            if ids:
+                _log("check", agent=agent, ids=ids)
             return self._json(200, {"agent": agent, "count": len(rows),
                                     "messages": msgs})
         if u.path == "/read":
@@ -300,6 +357,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("UPDATE messages SET status='done' WHERE id=?", (mid,))
                 db.commit()
             full = _row_full(r, atts); full["status"] = "done"
+            _log("read", id=mid)
             return self._json(200, full)
         if u.path == "/ack":
             # Cierre de lazo en lote: un agente que TERMINÓ marca 'done' sus
@@ -322,6 +380,7 @@ class Handler(BaseHTTPRequestHandler):
                         "WHERE to_agent=? AND status IN ('read','unread')",
                         (agent,)).rowcount
                 db.commit()
+            _log("ack", agent=agent or None, ids=ids or None, acked=acked)
             return self._json(200, {"acked": acked})
         return self._json(404, {"error": "ruta desconocida"})
 
