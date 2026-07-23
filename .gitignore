@@ -21,3 +21,5 @@ keys.json
 *keys.json
 .jela-state/
 wake-log
+*.bak-*
+hub/*.db

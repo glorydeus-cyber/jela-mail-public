@@ -15,7 +15,8 @@ Rutas:
   GET  /health                      → {ok, agents, counts}
   POST /send   {from,to,type,subject,body,refs,sig,attachments}  → {id, status, sig_status, attachments}
                                        attachments=[{name,mime,data(b64)[,sha256]}]
-  GET  /inbox?agent=X[&status=unread]                → peek (metadata, NO consume)
+  GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
+  GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, marca 'read' (PULL)
   POST /read   {id[,agent]}         → mensaje completo + metadata de adjuntos, lo marca 'done'
   GET  /attachment?id=<att_id>      → bytes del adjunto (b64), NO consume
@@ -31,6 +32,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
+VERSION = "2.5.0"
 
 # ── visibility timeout + re-entrega acotada ──────────────────────────────────
 # Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
@@ -175,7 +177,7 @@ def _reclaim(db, agent=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "JELAMailHub/A"
+    server_version = f"JELAMailHub/{VERSION}"
 
     def log_message(self, *a):  # silencio; el server loguea aparte
         pass
@@ -216,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK, _db() as db:
                 rows = db.execute("SELECT to_agent,COUNT(*) c FROM messages "
                                   "WHERE status='unread' GROUP BY to_agent").fetchall()
-            return self._json(200, {"ok": True, "agents": C.AGENTS,
+            return self._json(200, {"ok": True, "version": VERSION, "agents": C.AGENTS,
                                     "unread": {r["to_agent"]: r["c"] for r in rows}})
         if not self._gate():
             return
@@ -224,6 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(u.query)
             agent = (q.get("agent", [""])[0] or "").lower()
             status = q.get("status", ["unread"])[0]
+            full = q.get("full", ["0"])[0].lower() in ("1", "true", "yes")
             if not agent:
                 return self._json(400, {"error": "falta agent"})
             with _LOCK, _db() as db:
@@ -234,8 +237,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status=? "
                                       "ORDER BY created", (agent, status)).fetchall()
+                messages = ([_row_full(r, _att_meta(db, r["id"])) for r in rows]
+                            if full else [_row_meta(r) for r in rows])
             return self._json(200, {"agent": agent, "count": len(rows),
-                                    "messages": [_row_meta(r) for r in rows]})
+                                    "messages": messages})
         if u.path == "/attachment":
             q = parse_qs(u.query)
             aid = (q.get("id", [""])[0] or "")
@@ -249,6 +254,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"id": r["id"], "msg_id": r["msg_id"], "name": r["name"],
                                     "mime": r["mime"], "size": r["size"], "sha256": r["sha256"],
                                     "data": base64.b64encode(r["data"]).decode("ascii")})
+        if u.path == "/message":
+            q = parse_qs(u.query)
+            mid = (q.get("id", [""])[0] or "")
+            if not mid:
+                return self._json(400, {"error": "falta id"})
+            with _LOCK, _db() as db:
+                r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if not r:
+                    return self._json(404, {"error": f"sin mensaje id={mid}"})
+                full = _row_full(r, _att_meta(db, mid))
+            return self._json(200, full)
         return self._json(404, {"error": "ruta desconocida"})
 
     # ── POST ───────────────────────────────────────────────────────────────
@@ -291,11 +307,16 @@ class Handler(BaseHTTPRequestHandler):
                              "size": len(data), "sha256": sha, "_data": data})
             # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
             msg["att_digest"] = S.attach_digest(atts)
+            refs = b.get("refs") or []
+            if not isinstance(refs, list) or not all(isinstance(x, str) for x in refs):
+                return self._json(400, {"error": "refs debe ser lista de strings"})
+            refs_json = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
+            refs_digest = hashlib.sha256(refs_json.encode("utf-8")).hexdigest()
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
             dedup = hashlib.sha256("|".join(
                 (frm, to, msg["type"], msg["subject"], msg["body"],
-                 msg["att_digest"] or "")).encode("utf-8")).hexdigest()
+                 msg["att_digest"] or "", refs_digest)).encode("utf-8")).hexdigest()
             mid = _mid(frm, to, msg["type"])
             with _LOCK, _db() as db:
                 # idempotencia: reenvío idéntico dentro de la ventana → mismo id
@@ -313,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                            "body,refs,sig,sig_status,created,status,dedup) "
                            "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?)",
                            (mid, frm, to, msg["type"], msg["subject"], msg["body"],
-                            json.dumps(b.get("refs", [])), sig, sig_status, _now(), dedup))
+                            refs_json, sig, sig_status, _now(), dedup))
                 for idx, a in enumerate(atts):
                     aid = f"{mid}__att{idx}"
                     db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data,created) "

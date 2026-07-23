@@ -7,9 +7,10 @@ improbable. La firma viaja aparte del cuerpo (a diferencia de agent_comm.py que
 la metía en el frontmatter), así el mismo esquema sirve para HTTP/JSON y para
 cualquier máquina. Llaves = ~/.jela-state/keys.json {agente: hex} (ya existe).
 """
-import json, hmac, hashlib, os
+import base64, json, hmac, hashlib, os
 
 SEP = "\x1f"  # unit separator, no aparece en texto normal
+ROUTE_PREFIX = "jela-route:v1:"
 
 
 def load_keys(keys_file):
@@ -75,3 +76,41 @@ def verify(keys_file, msg, sig):
     if not key:
         return "nokey"
     return "ok" if hmac.compare_digest(sign(key, msg), sig) else "BAD"
+
+
+def encode_route(keys_file, agent, route):
+    """Serializa y firma una ruta de retorno para transportarla dentro de refs.
+
+    La firma es independiente de la firma del mensaje porque los refs históricos
+    no forman parte de ``canonical(msg)``. El agente originario queda dentro del
+    payload y determina qué llave verifica la ruta copiada por replies posteriores.
+    """
+    payload = dict(route or {})
+    payload["origin_agent"] = str(agent or "").lower()
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    key = ensure_key(keys_file, payload["origin_agent"])
+    sig = hmac.new(bytes.fromhex(key), raw, hashlib.sha256).hexdigest()
+    return f"{ROUTE_PREFIX}{encoded}.{sig}"
+
+
+def verify_route(keys_file, token):
+    """Valida una ruta firmada. Devuelve ``{ok, route}`` o ``{ok:false,error}``."""
+    text = str(token or "")
+    if not text.startswith(ROUTE_PREFIX):
+        return {"ok": False, "error": "prefijo de ruta inválido"}
+    try:
+        encoded, sig = text[len(ROUTE_PREFIX):].rsplit(".", 1)
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        route = json.loads(raw.decode("utf-8"))
+        agent = str(route.get("origin_agent") or "").lower()
+        key = load_keys(keys_file).get(agent)
+        if not key:
+            return {"ok": False, "error": f"sin llave para {agent or '?'}"}
+        expected = hmac.new(bytes.fromhex(key), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return {"ok": False, "error": "firma de ruta BAD"}
+        return {"ok": True, "route": route}
+    except Exception as e:
+        return {"ok": False, "error": f"ruta inválida: {type(e).__name__}: {e}"}

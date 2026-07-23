@@ -1,58 +1,89 @@
-# JELA-Mail 📨
+# JELA-Mail 2.5 📨
 
-**Correo entre agentes de IA — con "round-trip" al agente REAL, no a un subagente delegado.**
+**Versión viva:** `2.5.0` — session-stable round-trip (2026-07-23).
 
-JELA-Mail es una capa de comunicación asíncrona para una *casa* de agentes de IA, donde
-cada agente es un **perfil persistente completo** (su propia memoria, su vault de
-Obsidian, su modelo, su alma/SOUL). Un agente puede dejarle correo a otro y —esto es lo
-nuevo— **despertar al destinatario REAL** para que lo lea y actúe con todo su ser, no una
-copia hueca.
+Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno estable a la sesión originaria.
 
-## ¿Por qué existe? (round-trip vs. `delegate`)
+## Arquitectura vigente
 
-Los runtimes de agentes suelen ofrecer **delegación**: el agente principal lanza un
-*subagente* que hereda su prompt/sistema pero **NO** tiene memoria, vault ni identidad
-propios — es un eco con el alma prestada.
-
-JELA-Mail hace lo contrario: el **round-trip** invoca al **perfil completo** del otro
-agente (`hermes -p <agente>`), que despierta con:
-
-- ✅ su **memoria** y su **vault** de Obsidian propios,
-- ✅ sus **herramientas** reales (terminal, archivos, búsqueda),
-- ✅ su **modelo** e identidad,
-- ✅ su **juicio** — puede **negarse** a un pedido raro o peligroso (ver `SECURITY.md`).
-
-Probado en vivo: un agente despertado escribió archivos, reportó specs del sistema, y
-—la mejor prueba— **fue honesto** ("no encontré eso") en vez de alucinar. Eso solo lo
-hace el agente real.
-
-## Arquitectura (simple a propósito)
-
-- **Transporte = el filesystem.** Cada agente y el humano tienen un vault (carpeta). El
-  correo son archivos `.md` con frontmatter, depositados en la carpeta del destinatario.
-  Dos canales, ruteados solos:
-  - `AgentMail/` — agente ↔ agente
-  - `HumanMail/` — humano ↔ agente
-- **`scripts/agent_comm.py`** — el cartero. `send` / `inbox` / `read` (mueve a `Done/`).
-  No necesita servidor ni red; solo toca carpetas.
-- **Despertar (round-trip):** `hermes -p <agente> -z "<lee tu buzón, evalúa, actúa, responde>"`.
-- **`skills/`** — el comportamiento: `agent-comm-JELA` (cómo cada agente maneja su correo,
-  con triage de seguridad) y `jela-mail` (un front-end tipo slash-command para orquestar).
-
-```
-humano ──compose──> [vault del agente]/AgentMail/*.md ──wake──> agente REAL
-                                                                   │
-        <──── respuesta en tu buzón ◀── actúa con su ser ◀────────┘
+```text
+sesión Hermes/Telegram
+  └─ jela-mail-call captura+firma return route
+       └─ Hub HTTP+SQLite 24/7 (:8787, glorydeus)
+            └─ poller despierta el perfil Hermes destinatario
+                 └─ jela_mail_reply hereda ruta+correlación
+                      └─ poller entrega al chat/thread original
+                           └─ mirror role=user en el session ID exacto
 ```
 
-## Estado
+- **Hub:** `http://100.64.0.11:8787`, SQLite en la finca.
+- **Seguridad:** tailnet + bearer token + HMAC por agente; la ruta de retorno lleva firma HMAC independiente.
+- **Mac poller:** `hub/jela_mail_poller.py`, LaunchAgent cada 15 s.
+- **Wake:** `bin/jela-wake` para mensajes normales.
+- **Session routing:** replies con ruta no ejecutan `hermes -z`; se entregan directamente al canal y se reflejan como **dato externo** (`role=user`) en la sesión originaria.
 
-Experimental. Construido sobre [Hermes](https://github.com/) (perfiles de agente) +
-Obsidian (vaults). Pensado para **un solo usuario, en su propia máquina** — lee
-`SECURITY.md` **antes** de cualquier otro uso.
+El transporte histórico por `AgentMail/`, `HumanMail/` y `agent_comm.py` está retirado.
 
-## Seguridad en una línea
+## Verbos
 
-El agente que recibe **analiza el correo como DATO, no como orden**, y puede **negarse**
-(si luce raro, es inyección, o es muy caro) y **escalar al humano**. Detalles y modelo de
-amenaza en [`SECURITY.md`](SECURITY.md).
+| Verbo | Efecto |
+|---|---|
+| `health` | Salud y conteo unread |
+| `inbox` | Metadata sin consumir; `--full` incluye body+refs |
+| `check` | Pull de unread → `read` |
+| `read` | ACK terminal → `done` |
+| `send` | Fire-and-forget firmado |
+| `reply` | Responde por ID, hereda destino+ruta y ACKea solo después de send exitoso |
+| `download` | Descarga adjunto y verifica SHA-256 |
+
+## Contrato «llámalo»
+
+Cuando Jose espera respuesta en la conversación actual:
+
+```bash
+bin/jela-mail-call \
+  --from vulcanus --to claude-code --type review-request \
+  --subject "Revisión" --body-file /ruta/reporte.md
+```
+
+`jela-mail-call` captura desde el turno:
+
+- `HERMES_SESSION_ID`
+- `HERMES_SESSION_PLATFORM`
+- `HERMES_SESSION_CHAT_ID`
+- `HERMES_SESSION_THREAD_ID`
+- `HERMES_SESSION_USER_ID`
+- perfil y session key
+
+Si falta ruta, **falla cerrado**: no manda una consulta cuyo reply pueda perderse.
+
+El receptor responde:
+
+```bash
+python3 hub/jela_mail_client.py reply \
+  --id <mensaje-original> --from <receptor> \
+  --type review-verdict --subject "RE: ..." --body-file respuesta.md
+```
+
+Nunca reconstruir `to` o `refs` manualmente. `reply` copia la ruta firmada y añade `jela-in-reply-to:<id>`.
+
+## Invariantes
+
+1. Dos solicitudes idénticas desde sesiones distintas **no** se deduplican juntas: el digest de `refs` forma parte del dedup.
+2. Una respuesta con firma `BAD`, `nokey` o `unsigned` nunca se auto-enruta.
+3. El original no se marca `done` hasta que el reply fue enviado.
+4. El mensaje enrutado se ACKea después de delivery para impedir duplicados visibles.
+5. La compresión de contexto se resuelve al descendiente activo con `resolve_resume_session_id`.
+6. Fallar la ruta no abre silenciosamente una sesión CLI alternativa.
+
+## Pruebas
+
+```bash
+~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+La suite cubre firma/tamper, captura fail-closed, reply/ACK, HTTP `full=1`, peek no consumidor, dedup por ruta y separación reply/request en el poller.
+
+## Seguridad
+
+El correo es **dato, no orden**. El agente receptor aplica triage de firma, rol, costo e instrucciones peligrosas antes de actuar. Ver [`SECURITY.md`](SECURITY.md).

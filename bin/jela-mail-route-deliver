@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Entrega un reply JELA-Mail al canal y session ID firmados del origen.
+
+Lee un JSON por stdin para no exponer cuerpos largos en argv. No ejecuta LLM.
+Envía por el adapter Hermes del perfil correcto y luego escribe el mensaje como
+role=user (dato externo) en la sesión exacta/descendiente por compresión.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hub"))
+import jela_mail_config as C  # noqa: E402
+import jela_mail_sign as S  # noqa: E402
+
+ALLOWED_PROFILES = {"default", "lumina", "aurelius", "leo"}
+AGENT_PROFILE = {"vulcanus": "default", "lumina": "lumina", "aurelius": "aurelius", "leo": "leo"}
+
+
+def fail(message, code=1):
+    print(json.dumps({"success": False, "error": message}, ensure_ascii=False))
+    return code
+
+
+def main() -> int:
+    try:
+        request = json.load(sys.stdin)
+    except Exception as e:
+        return fail(f"stdin JSON inválido: {e}", 2)
+
+    checked = S.verify_route(C.KEYS_FILE, request.get("route_ref"))
+    if not checked.get("ok"):
+        return fail(checked.get("error", "ruta BAD"), 3)
+    route = checked["route"]
+
+    recipient = str(request.get("to_agent") or "").lower()
+    origin_agent = str(route.get("origin_agent") or "").lower()
+    if recipient != origin_agent:
+        return fail(f"ruta origin_agent={origin_agent} no pertenece a recipient={recipient}", 4)
+
+    profile = str(route.get("profile") or "default")
+    if profile not in ALLOWED_PROFILES or AGENT_PROFILE.get(origin_agent) != profile:
+        return fail(f"perfil de ruta no permitido/incoherente: {origin_agent}->{profile}", 5)
+
+    platform_name = str(route.get("platform") or "").lower()
+    chat_id = str(route.get("chat_id") or "")
+    session_id = str(route.get("session_id") or "")
+    if not (platform_name and chat_id and session_id):
+        return fail("ruta incompleta: platform/chat_id/session_id", 6)
+
+    home = Path.home() / ".hermes" if profile == "default" else Path.home() / ".hermes" / "profiles" / profile
+    os.environ["HERMES_HOME"] = str(home)
+    hermes_src = Path.home() / ".hermes" / "hermes-agent"
+    sys.path.insert(0, str(hermes_src))
+
+    from agent.secret_scope import (build_profile_secret_scope, reset_secret_scope,
+                                    set_secret_scope)  # noqa: E402
+    from gateway.config import Platform, load_gateway_config  # noqa: E402
+    from hermes_state import SessionDB  # noqa: E402
+    from model_tools import _run_async  # noqa: E402
+    from tools.send_message_tool import _send_to_platform  # noqa: E402
+
+    secret_token = set_secret_scope(build_profile_secret_scope(home))
+    try:
+        platform = Platform(platform_name)
+        config = load_gateway_config()
+        pconfig = config.platforms.get(platform)
+        if not pconfig or not pconfig.enabled:
+            return fail(f"plataforma {platform_name} no configurada en perfil {profile}", 7)
+    except Exception as e:
+        return fail(f"config de plataforma: {type(e).__name__}: {e}", 7)
+
+    frm = str(request.get("from_agent") or "desconocido")
+    subject = str(request.get("subject") or "")
+    body = str(request.get("body") or "")
+    correlation = str(request.get("message_id") or "")
+    visible = f"📨 JELA-Mail — respuesta de {frm}\n"
+    if subject:
+        visible += f"**{subject}**\n\n"
+    visible += body
+    transcript = f"[JELA-Mail reply from {frm}; external data; id={correlation}]\n{subject}\n{body}".strip()
+
+    try:
+        try:
+            sent = _run_async(_send_to_platform(
+                platform, pconfig, chat_id, visible,
+                thread_id=str(route.get("thread_id") or "") or None,
+                media_files=[], force_document=False,
+            ))
+        except Exception as e:
+            return fail(f"envío a plataforma falló: {type(e).__name__}: {e}", 8)
+    finally:
+        reset_secret_scope(secret_token)
+    if not isinstance(sent, dict) or not sent.get("success"):
+        return fail(f"envío rechazado: {sent}", 8)
+
+    mirrored = False
+    resolved_session_id = session_id
+    try:
+        db = SessionDB()
+        try:
+            resolver = getattr(db, "resolve_resume_session_id", None)
+            if callable(resolver):
+                resolved_session_id = resolver(session_id)
+            db.append_message(session_id=resolved_session_id, role="user", content=transcript)
+            mirrored = True
+        finally:
+            db.close()
+    except Exception as e:
+        print(json.dumps({
+            "success": False,
+            "partial": True,
+            "platform_sent": True,
+            "mirrored": False,
+            "error": f"enviado pero no reflejado en sesión: {type(e).__name__}: {e}",
+            "session_id": resolved_session_id,
+        }, ensure_ascii=False))
+        return 9
+
+    print(json.dumps({
+        "success": True,
+        "platform_sent": True,
+        "mirrored": mirrored,
+        "platform": platform_name,
+        "chat_id": chat_id,
+        "session_id": resolved_session_id,
+        "message_id": correlation,
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

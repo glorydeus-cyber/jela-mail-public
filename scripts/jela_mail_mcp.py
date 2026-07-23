@@ -28,7 +28,11 @@ mcp = FastMCP(
         "claude-code, jose, ignis, copiloto. NO existe 'claude' — el buzón de "
         "Claude Code es 'claude-code'. El hub NO valida destinatarios: un nombre "
         "fuera del roster crea un buzón fantasma que nadie revisa. Ante la duda, "
-        "confirma el roster vivo con jela_mail_health antes de enviar."
+        "confirma el roster vivo con jela_mail_health antes de enviar. ROUND-TRIP: "
+        "cuando Jose diga 'llámalo', 'que revise' o espere respuesta en la sesión "
+        "actual, NO uses jela_mail_send directamente: usa bin/jela-mail-call desde "
+        "terminal para capturar la ruta Hermes firmada. Para responder un mensaje, "
+        "usa jela_mail_reply; hereda destino y ruta sin copiarlos manualmente."
     ),
 )
 
@@ -50,8 +54,23 @@ def jela_mail_send(sender: str, to: str, subject: str, body: str,
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
     instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
+    FIRE-AND-FORGET. Si el usuario espera que la respuesta regrese a su sesión actual
+    ('llámalo', 'consúltale', 'que revise'), usa `bin/jela-mail-call` por terminal;
+    los MCP stdio persistentes no ven HERMES_SESSION_* del turno.
     Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [])
+
+
+@mcp.tool()
+def jela_mail_reply(original_id: str, sender: str, subject: str, body: str,
+                    type: str = "fyi", refs: list[str] | None = None,
+                    attachments: list[str] | None = None) -> dict:
+    """Responde a `original_id` por el camino estable. El destino se toma del mensaje
+    original y su ruta Hermes firmada se hereda automáticamente. Marca el original
+    done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
+    nunca reconstruyas `to`/refs a mano."""
+    return MC.reply(original_id, sender, type, subject, body,
+                    refs or [], attachments or [])
 
 
 @mcp.tool()

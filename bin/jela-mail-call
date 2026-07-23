@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""JELA-Mail round-trip sender: captura la ruta Hermes del turno originario.
+
+Uso exclusivo para consultas donde la respuesta debe volver a la misma sesión
+("llámalo", "consúltale", "que revise"). Para fire-and-forget existe send/MCP.
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hub"))
+import jela_mail_client as MC  # noqa: E402
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="envía JELA-Mail con reply-route Hermes firmada")
+    p.add_argument("--from", dest="frm", required=True)
+    p.add_argument("--to", required=True)
+    p.add_argument("--type", default="question")
+    p.add_argument("--subject", default="")
+    p.add_argument("--body", default="")
+    p.add_argument("--body-file")
+    p.add_argument("--ref", action="append")
+    p.add_argument("--attach", action="append")
+    a = p.parse_args()
+
+    body = a.body
+    if a.body_file:
+        with open(a.body_file, encoding="utf-8") as f:
+            body = f.read()
+
+    try:
+        route_ref = MC.route_from_env(a.frm, os.environ)
+    except Exception as e:
+        print(json.dumps({"error": str(e), "roundtrip": False}, ensure_ascii=False))
+        return 2
+
+    refs = [route_ref] + list(a.ref or [])
+    result = MC.send(a.frm, a.to, a.type, a.subject, body, refs, a.attach)
+    result["roundtrip"] = not bool(result.get("error"))
+    result["origin_session_id"] = os.environ.get("HERMES_SESSION_ID", "")
+    result["origin_platform"] = os.environ.get("HERMES_SESSION_PLATFORM", "")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result.get("error") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

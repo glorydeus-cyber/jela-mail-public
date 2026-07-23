@@ -13,7 +13,7 @@ CLI:
   python jela_mail_client.py check --agent lumina        # PULL (marca read)
   python jela_mail_client.py read  --id <id>             # completo, marca done
 """
-import json, os, sys, argparse, base64, hashlib, mimetypes
+import json, os, sys, argparse, base64, hashlib, mimetypes, datetime
 import urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -100,8 +100,38 @@ def download(att_id, out_path):
     return {"id": att_id, "name": r.get("name"), "size": len(raw), "sha256": got, "saved": dest}
 
 
-def inbox(agent, status="unread"):
-    return _req("GET", f"/inbox?agent={agent.lower()}&status={status}")
+def route_from_env(frm, env=None):
+    """Crea una ruta firmada desde el turno Hermes que invoca el wrapper.
+
+    Los MCP stdio son procesos persistentes y NO reciben los HERMES_SESSION_* de
+    cada turno; por eso esta función se usa desde ``bin/jela-mail-call``, ejecutado
+    por terminal dentro del turno originario.
+    """
+    e = os.environ if env is None else env
+    sid = str(e.get("HERMES_SESSION_ID") or "").strip()
+    platform = str(e.get("HERMES_SESSION_PLATFORM") or "").strip().lower()
+    chat_id = str(e.get("HERMES_SESSION_CHAT_ID") or "").strip()
+    if not (sid and platform and chat_id):
+        raise RuntimeError(
+            "round-trip sin ruta: faltan HERMES_SESSION_ID/PLATFORM/CHAT_ID"
+        )
+    profile = str(e.get("HERMES_SESSION_PROFILE") or "").strip() or "default"
+    route = {
+        "session_id": sid,
+        "session_key": str(e.get("HERMES_SESSION_KEY") or "").strip(),
+        "profile": profile,
+        "platform": platform,
+        "chat_id": chat_id,
+        "thread_id": str(e.get("HERMES_SESSION_THREAD_ID") or "").strip(),
+        "user_id": str(e.get("HERMES_SESSION_USER_ID") or "").strip(),
+        "created": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    return S.encode_route(C.KEYS_FILE, frm, route)
+
+
+def inbox(agent, status="unread", full=False):
+    suffix = "&full=1" if full else ""
+    return _req("GET", f"/inbox?agent={agent.lower()}&status={status}{suffix}")
 
 
 def check(agent):
@@ -110,6 +140,36 @@ def check(agent):
 
 def read(mid):
     return _req("POST", "/read", {"id": mid})
+
+
+def peek(mid):
+    """Lee un mensaje completo sin cambiar status."""
+    return _req("GET", f"/message?id={mid}")
+
+
+def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
+          attachments=None):
+    """Responde a un mensaje y hereda mecánicamente su ruta/correlación.
+
+    El destino se toma del remitente original, nunca del modelo. El original se
+    marca done SOLO después de que /send confirma éxito (fail-safe ante red caída).
+    """
+    original = peek(original_id)
+    if original.get("error"):
+        return original
+    if str(original.get("to_agent") or "").lower() != str(sender or "").lower():
+        return {"error": "sender no coincide con el destinatario del original"}
+    inherited = list(original.get("refs") or [])
+    inherited.extend(refs or [])
+    inherited.append(f"jela-in-reply-to:{original_id}")
+    # dedup estable sin perder orden
+    inherited = list(dict.fromkeys(str(x) for x in inherited if str(x)))
+    result: dict = send(sender, original.get("from_agent", ""), mtype, subject, body,
+                        inherited, attachments)
+    if not result.get("error"):
+        ack = read(original_id)
+        result["original_acked"] = ack.get("status") == "done"
+    return result
 
 
 def _pp(obj):
@@ -129,17 +189,33 @@ def main():
     s.add_argument("--ref", action="append")
     s.add_argument("--attach", action="append", help="ruta a archivo a adjuntar (repetible)")
     i = sub.add_parser("inbox"); i.add_argument("--agent", required=True); i.add_argument("--status", default="unread")
+    i.add_argument("--full", action="store_true", help="incluye body+refs sin consumir")
     c = sub.add_parser("check"); c.add_argument("--agent", required=True)
     r = sub.add_parser("read");  r.add_argument("--id", required=True)
+    rp = sub.add_parser("reply")
+    rp.add_argument("--id", required=True, help="id del mensaje original")
+    rp.add_argument("--from", dest="frm", required=True)
+    rp.add_argument("--type", default="fyi")
+    rp.add_argument("--subject", default="")
+    rp.add_argument("--body", default="")
+    rp.add_argument("--body-file")
+    rp.add_argument("--ref", action="append")
+    rp.add_argument("--attach", action="append")
     at = sub.add_parser("attachment"); at.add_argument("--id", required=True)
     dl = sub.add_parser("download"); dl.add_argument("--id", required=True)
     dl.add_argument("--out", required=True, help="ruta de salida (archivo o directorio)")
     a = p.parse_args()
     if a.cmd == "health": _pp(health())
     elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach))
-    elif a.cmd == "inbox": _pp(inbox(a.agent, a.status))
+    elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))
+    elif a.cmd == "reply":
+        body = a.body
+        if a.body_file:
+            with open(a.body_file, encoding="utf-8") as f:
+                body = f.read()
+        _pp(reply(a.id, a.frm, a.type, a.subject, body, a.ref, a.attach))
     elif a.cmd == "attachment": _pp(attachment(a.id))
     elif a.cmd == "download": _pp(download(a.id, a.out))
 
