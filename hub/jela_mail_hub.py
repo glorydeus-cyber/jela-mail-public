@@ -32,7 +32,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 
 # ── visibility timeout + re-entrega acotada ──────────────────────────────────
 # Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
@@ -158,19 +158,40 @@ def _reclaim(db, agent=None):
         _log("stuck", ids=[r["id"] for r in stuck_rows])
         # Dead-letter visible: avisa a Vulcanus. Jose no consume buzón del hub;
         # lo dirigido a él entra por Obsidian/Telegram, nunca por JELA-Mail.
+        # BLINDAJE DEL AVISO (2026-07-25). Este INSERT tumbaba el hub: _reclaim marca N
+        # mensajes 'stuck' de golpe y el id sale de _mid() = reloj con %f, pero el reloj de
+        # Windows (la finca corre el hub) tiene granularidad ~15 ms → varios avisos con el
+        # MISMO id → UNIQUE constraint failed → muere el hilo del request → el cliente ve
+        # "RemoteDisconnected". El buzón de ignis (5 mensajes venciendo a la vez) quedó
+        # ILEGIBLE durante días. Tres candados: id único garantizado, dedup por refs (un
+        # aviso por atascado, no uno por pasada) y try/except — LEER UN BUZÓN NUNCA PUEDE
+        # DEPENDER DE QUE EL AVISO SE PUEDA ESCRIBIR.
         for r in stuck_rows:
             if r["from_agent"] == "hub" or r["to_agent"] == "jose":
                 continue
-            nid = _mid("hub", "vulcanus", "system")
-            db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
-                       "body,refs,sig,sig_status,created,status) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
-                       (nid, "hub", "vulcanus", "system",
-                        f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
-                        f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
-                        f"{MAX_DELIVERIES} entregas sin ACK y quedó en 'stuck'. "
-                        f"Revisar al agente '{r['to_agent']}'.",
-                        json.dumps([r["id"]]), "", "unsigned", _now()))
+            try:
+                ya = db.execute(
+                    "SELECT 1 FROM messages WHERE from_agent='hub' AND to_agent='vulcanus' "
+                    "AND refs LIKE ? LIMIT 1", (f'%{r["id"]}%',)).fetchone()
+                if ya:
+                    continue
+                base = _mid("hub", "vulcanus", "system")
+                nid, n = base, 1
+                while db.execute("SELECT 1 FROM messages WHERE id=? LIMIT 1",
+                                 (nid,)).fetchone():
+                    n += 1
+                    nid = f"{base}-{n}"
+                db.execute("INSERT OR IGNORE INTO messages(id,from_agent,to_agent,mtype,subject,"
+                           "body,refs,sig,sig_status,created,status) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
+                           (nid, "hub", "vulcanus", "system",
+                            f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
+                            f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
+                            f"{MAX_DELIVERIES} entregas sin ACK y quedó en 'stuck'. "
+                            f"Revisar al agente '{r['to_agent']}'.",
+                            json.dumps([r["id"]]), "", "unsigned", _now()))
+            except Exception as e:  # noqa: BLE001
+                _log("stuck_alert_error", id=r["id"], error=f"{type(e).__name__}: {e}")
     if re_ids or stuck_rows:
         db.commit()
     return len(re_ids), len(stuck_rows)
