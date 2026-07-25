@@ -67,7 +67,14 @@ def _wake_cmd(agent, n, ids=None):
         f"Jose por Telegram. Actua segun el tipo. Si respondes, usa SIEMPRE "
         f"`jela_mail_reply(original_id=<id>, sender={agent}, ...)` (o CLI "
         f"`python3 {CLIENT} reply --id <id> --from {agent} ...`): reply hereda "
-        f"destino y ruta; nunca reconstruyas `to`/refs ni uses send para una respuesta."
+        f"destino y ruta; nunca reconstruyas `to`/refs ni uses send para una respuesta. "
+        # ACK OBLIGATORIO (2026-07-25): sin esto la cola re-entrega el mensaje 2 veces y
+        # lo deja en 'stuck', lo que genera un aviso de atasco al buzon de Jose. Medido:
+        # 20 mensajes 'stuck' acumulados para ignis y avisos repetidos a Jose, solo porque
+        # este prompt automatico no pedia el ACK que la skill jela-mail si documenta.
+        f"CIERRA CADA mensaje que proceses con `python3 {CLIENT} read --id <id>` (ACK a "
+        f"'done'), tambien los informativos que no requieren respuesta. Si no lo haces, "
+        f"la cola te lo re-entrega y acaba molestando a Jose con un aviso de atasco."
     )
     jw = shutil.which("jela-wake") or os.path.expanduser("~/.local/bin/jela-wake")
     if os.path.exists(jw):

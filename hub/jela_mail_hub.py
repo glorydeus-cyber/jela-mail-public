@@ -32,7 +32,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 
 # ── visibility timeout + re-entrega acotada ──────────────────────────────────
 # Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
@@ -156,16 +156,16 @@ def _reclaim(db, agent=None):
         db.executemany("UPDATE messages SET status='stuck' WHERE id=?",
                        [(r["id"],) for r in stuck_rows])
         _log("stuck", ids=[r["id"] for r in stuck_rows])
-        # dead-letter YA NO es mudo: aviso al buzón de jose. Guardas anti-loop:
-        # nunca avisar sobre mensajes del propio hub, ni sobre mensajes A jose.
+        # Dead-letter visible: avisa a Vulcanus. Jose no consume buzón del hub;
+        # lo dirigido a él entra por Obsidian/Telegram, nunca por JELA-Mail.
         for r in stuck_rows:
             if r["from_agent"] == "hub" or r["to_agent"] == "jose":
                 continue
-            nid = _mid("hub", "jose", "system")
+            nid = _mid("hub", "vulcanus", "system")
             db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
                        "body,refs,sig,sig_status,created,status) "
                        "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
-                       (nid, "hub", "jose", "system",
+                       (nid, "hub", "vulcanus", "system",
                         f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
                         f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
                         f"{MAX_DELIVERIES} entregas sin ACK y quedó en 'stuck'. "
@@ -278,6 +278,10 @@ class Handler(BaseHTTPRequestHandler):
             to  = (b.get("to") or "").lower()
             if not frm or not to:
                 return self._json(400, {"error": "faltan from/to"})
+            if to == "jose":
+                return self._json(400, {"error":
+                    "buzón 'jose' retirado: usa 00 ATRIUM-JELA/0.Inbox vía jela-obsidian "
+                    "o Telegram si es urgente"})
             msg = {"from": frm, "to": to, "type": b.get("type", "fyi"),
                    "subject": b.get("subject", ""), "body": b.get("body", "")}
             # ── adjuntos: decodificar, validar tamaño/conteo, recomputar sha256 ──
