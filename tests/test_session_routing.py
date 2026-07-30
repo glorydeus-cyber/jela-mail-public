@@ -106,7 +106,7 @@ class SessionRoutingTests(unittest.TestCase):
                     f"http://127.0.0.1:{server.server_port}/health", timeout=5
                 ) as response:
                     health = json.loads(response.read().decode("utf-8"))
-                self.assertEqual(health["version"], "2.5.0")
+                self.assertEqual(health["version"], hub.VERSION)
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/inbox?agent=b&status=unread&full=1",
                     headers={"X-JELA-Token": "test-token"},
