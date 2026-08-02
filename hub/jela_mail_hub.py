@@ -84,6 +84,10 @@ def _db():
     if "dedup" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN dedup TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dedup ON messages(dedup)")
+    if "urgency" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN urgency TEXT NOT NULL DEFAULT 'carta'")
+    if "context" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN context TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -109,7 +113,7 @@ def _mid(frm, to, mtype):
 
 def _row_meta(r):
     return {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
-                              "created", "status", "sig_status")}
+                              "created", "status", "sig_status", "urgency", "context")}
 
 
 def _att_meta(db, msg_id):
@@ -303,6 +307,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error":
                     "buzón 'jose' retirado: usa 00 ATRIUM-JELA/0.Inbox vía jela-obsidian "
                     "o Telegram si es urgente"})
+            # ── urgency: obligatorio, text o carta ──
+            urgency = (b.get("urgency") or "").strip().lower()
+            if urgency not in ("text", "carta"):
+                return self._json(400, {"error":
+                    "urgency es obligatorio. Elige: 'carta' (el agente duerme, solo lo ve "
+                    "cuando el usuario inicia sesión) o 'text' (el agente despierta y lo "
+                    "procesa ahora)."})
+            # ── context: obligatorio, no vacío ──
+            context = (b.get("context") or "").strip()
+            if not context:
+                return self._json(400, {"error":
+                    "context es obligatorio. Incluye rutas de archivos, vaults, sesiones, "
+                    "o referencias JELA-Brain que el destinatario necesita para entender "
+                    "el mensaje sin tener que buscar."})
             msg = {"from": frm, "to": to, "type": b.get("type", "fyi"),
                    "subject": b.get("subject", ""), "body": b.get("body", "")}
             # ── adjuntos: decodificar, validar tamaño/conteo, recomputar sha256 ──
@@ -356,10 +374,10 @@ class Handler(BaseHTTPRequestHandler):
                                             "sig_status": prev["sig_status"],
                                             "attachments": len(atts), "dup": True})
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
-                           "body,refs,sig,sig_status,created,status,dedup) "
-                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?)",
+                           "body,refs,sig,sig_status,created,status,dedup,urgency,context) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?)",
                            (mid, frm, to, msg["type"], msg["subject"], msg["body"],
-                            refs_json, sig, sig_status, _now(), dedup))
+                            refs_json, sig, sig_status, _now(), dedup, urgency, context))
                 for idx, a in enumerate(atts):
                     aid = f"{mid}__att{idx}"
                     db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data,created) "
@@ -367,9 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                                (aid, mid, a["name"], a["mime"], a["size"], a["sha256"],
                                 a["_data"], _now()))
                 db.commit()
-            _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts))
+            _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts), urgency=urgency)
             return self._json(200, {"id": mid, "status": "unread", "sig_status": sig_status,
-                                    "attachments": len(atts)})
+                                    "attachments": len(atts), "urgency": urgency})
         if u.path == "/check":
             agent = (b.get("agent") or "").lower()
             if not agent:

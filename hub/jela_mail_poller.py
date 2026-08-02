@@ -162,8 +162,15 @@ def poll_once(dry=False, verbose=True):
             # Los replies con ruta NUNCA caen al wake CLI, aun si falla la entrega.
         if not remaining:
             continue
-        n = len(remaining)
-        ids = [m.get("id", "") for m in remaining]
+        # ── Filtro por urgency: solo 'text' despierta al agente ──
+        cartas = [m for m in remaining if (m.get("urgency") or "carta").strip().lower() != "text"]
+        textos = [m for m in remaining if (m.get("urgency") or "carta").strip().lower() == "text"]
+        if cartas and verbose:
+            print(f"📬 {agent}: {len(cartas)} carta(s) — no despierto, esperan Fase 0")
+        if not textos:
+            continue
+        n = len(textos)
+        ids = [m.get("id", "") for m in textos]
         last = state.get(agent, 0)
         if now - last < COOLDOWN:
             if verbose:

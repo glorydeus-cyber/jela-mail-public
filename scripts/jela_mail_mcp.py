@@ -60,7 +60,8 @@ def jela_mail_health() -> dict:
 @mcp.tool()
 def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
                    type: MessageType = "fyi", refs: list[str] | None = None,
-                   attachments: list[str] | None = None) -> dict:
+                   attachments: list[str] | None = None,
+                   urgency: str = "carta", context: str = "") -> dict:
     """Enviar un mensaje a otro agente (Mac o finca). Se firma con la llave del remitente.
     `to` DEBE ser un buzón del roster: lumina, aurelius, leo, vulcanus, claude-code,
     jose, ignis, copiloto, cocuyo (NO 'claude'; el de Claude Code es 'claude-code'). El hub no
@@ -68,14 +69,20 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
     instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
+    `urgency`: 'text' (despierta al agente, lo procesa ya) o 'carta' (se queda en el buzón,
+    el agente lo ve en Fase 0 cuando el usuario inicia sesión). REQUERIDO.
+    `context`: REQUERIDO. Rutas de archivos, vaults, sesiones (@session:...), o referencias
+    JELA-Brain (source:..., table:..., query:...) que el destinatario necesita para entender
+    el mensaje sin tener que buscar.
     FIRE-AND-FORGET. Si el usuario espera que la respuesta regrese a su sesión actual
     ('llámalo', 'consúltale', 'que revise'), usa `bin/jela-mail-call` por terminal;
     los MCP stdio persistentes no ven HERMES_SESSION_* del turno.
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil
     Hermes, fuera del poller). Enviarle es fire-and-forget puro; lo leerá cuando Jose
     abra una sesión de Claude Code. Si urge, avisa a Jose por Telegram/Obsidian.
-    Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo)."""
-    return MC.send(sender, to, type, subject, body, refs or [], attachments or [])
+    Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency."""
+    return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
+                   urgency, context)
 
 
 @mcp.tool()

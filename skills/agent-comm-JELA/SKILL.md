@@ -156,7 +156,7 @@ hermes chat -q "Revisa tu JELA-Mail: python3 ~/.openclaw/scripts/agent_comm.py i
 **Notas:**
 - `-p default` especifica el perfil destino (Vulcanus vive en `default`).
 - El timeout default de `hermes chat -q` puede ser corto para tareas que requieren múltiples tool calls. Usar `timeout=300` o más.
-- El agente despertado tiene acceso completo a sus tools, skills, y memoria — EXCEPTO el MCP `leann` (no carga en one-shot `-z`). Para recall semántico usa el CLI: `jela-recall <agente> "consulta" [top-k]` (índices `lumina/aurelius/leo-memory`).
+- El agente despertado tiene acceso completo a sus tools, skills, y memoria — Para recall semántico usa el MCP **jela-brain** (`search_all`/`search_hybrid` source=<agente> + `get_passage`). (LEANN y el CLI `jela-recall`: RETIRADOS.)
 - Si el comando timeout, el mensaje SÍ llegó al inbox — solo la sesión del agente se cortó. Verificar respuesta con `inbox --agent lumina` después.
 
 ### Verificación de respuesta

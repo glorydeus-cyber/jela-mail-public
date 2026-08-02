@@ -60,10 +60,14 @@ def health():
     return _req("GET", "/health")
 
 
-def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None):
-    """attachments: lista de RUTAS a archivos del disco (se leen y firman con el mensaje)."""
+def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
+         urgency="carta", context=""):
+    """attachments: lista de RUTAS a archivos del disco (se leen y firman con el mensaje).
+    urgency: 'text' (despierta al agente) o 'carta' (espera a Fase 0).
+    context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita."""
     msg = {"from": frm.lower(), "to": to.lower(), "type": mtype,
-           "subject": subject or "", "body": body or ""}
+           "subject": subject or "", "body": body or "",
+           "urgency": urgency.strip().lower(), "context": context.strip()}
     atts = _build_attachments(attachments)
     # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
     msg["att_digest"] = S.attach_digest(atts)
@@ -184,6 +188,8 @@ def main():
     s.add_argument("--from", dest="frm", required=True)
     s.add_argument("--to", required=True)
     s.add_argument("--type", default="fyi")
+    s.add_argument("--urgency", default="carta", help="text (despierta) o carta (espera Fase 0)")
+    s.add_argument("--context", default="", help="rutas, vaults, sesiones o referencias JELA-Brain")
     s.add_argument("--subject", default="")
     s.add_argument("--body", default="")
     s.add_argument("--ref", action="append")
@@ -206,7 +212,7 @@ def main():
     dl.add_argument("--out", required=True, help="ruta de salida (archivo o directorio)")
     a = p.parse_args()
     if a.cmd == "health": _pp(health())
-    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach))
+    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context))
     elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))

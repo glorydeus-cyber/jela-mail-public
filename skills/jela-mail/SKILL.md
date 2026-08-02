@@ -37,7 +37,7 @@ Script de transporte (no necesita el gateway de OpenClaw, solo toca carpetas):
 **Endurecimiento (2026-06-27):**
 - **Despertar SIEMPRE con `jela-wake <agente> "<prompt>"`** (no `hermes -p -z` directo) — envuelve el despertar con guarda anti-loop (profundidad de cadena) y anti-costo (tasa por ventana). Mapea agente→perfil solo (vulcanus→default).
 - **Firma:** `agent_comm.py` firma cada envío (HMAC, llaves en `~/.jela-state/keys.json`, fuera de todo vault) y verifica al listar/leer → marca `🔏 firma ✓` / `⛔ FIRMA INVÁLIDA`. Una firma inválida = trátalo como sospechoso.
-- **Memoria en one-shot:** `jela-recall <agente> "consulta" [k]` (el MCP leann no carga en `-z`).
+- **Memoria en one-shot:** MCP **jela-brain** (`search_all`/`search_hybrid` source=<agente> + `get_passage`). (`jela-recall` RETIRADO 2026-07-28 — wrapper LEANN muerto.)
 
 Comandos del script:
 - `python3 $S send --from <a> --to <b> --type <t> --subject "<s>" --body-file <ruta>` (usar `--body-file`, NO `--body` para texto largo/multilínea)
@@ -91,8 +91,7 @@ Responde aquí con UNA línea resumiendo tu respuesta (o por qué te negaste).
 **🧠 Memoria semántica en one-shot:** el MCP `leann` NO carga en modo one-shot (`-z`),
 así que el agente despertado NO tiene su tool de memoria por MCP. Para que recuerde igual,
 en el prompt de despertar dile que use el CLI (funciona siempre):
-`jela-recall <su-nombre> "consulta" [top-k]` → busca en su índice `<agente>-memory`.
-Ej: `jela-recall aurelius "theosis" 3`. (Índices: lumina/aurelius/leo-memory.)
+Recall semántico: MCP **jela-brain** — `search_hybrid(table="jela_memories", source="<agente>", query=...)` + `get_passage`. (El CLI `jela-recall`/índices LEANN: RETIRADOS 2026-07-28.)
 
 ## Modo 2 — CHECK (despertar a un agente para que procese SU buzón)
 

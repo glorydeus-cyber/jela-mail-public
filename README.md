@@ -1,4 +1,4 @@
-# JELA-Mail 2.5 📨
+# JELA-Mail 2.5.2 📨
 
 **Versión viva:** `2.5.0` — session-stable round-trip (2026-07-23).
 
