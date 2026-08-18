@@ -178,6 +178,98 @@ class SessionRoutingTests(unittest.TestCase):
             poller.poll_once(dry=True, verbose=False)
         wake.assert_called_once()
 
+    def test_deliver_wakes_origin_agent_on_success(self):
+        """Fase C: un reply enrutado y entregado DESPIERTA al agente originario."""
+        with tempfile.TemporaryDirectory() as td:
+            keys = str(Path(td) / "keys.json")
+            route = {"session_id": "sess-1", "profile": "default",
+                     "platform": "telegram", "chat_id": "123"}
+            token = sign.encode_route(keys, "vulcanus", route)
+            reply = {"id": "m-reply", "sig_status": "ok", "from_agent": "leo",
+                     "refs": [token, "jela-in-reply-to:m-req"],
+                     "body": "respuesta de leo", "urgency": "text"}
+            with patch.object(poller, "S") as fake_sign:
+                fake_sign.verify_route.return_value = {"ok": True, "route": dict(route, origin_agent="vulcanus")}
+                with patch.object(poller, "subprocess") as sub, \
+                     patch.object(poller, "_load_state", return_value={}), \
+                     patch.object(poller, "_save_state"), \
+                     patch.object(poller, "CLIENT", "/hub/jela_mail_client.py"):
+                    cmd = poller._wake_origin_agent(token, reply)
+            self.assertIsNotNone(cmd)
+            self.assertIn("leo", cmd[-1], "el prompt debe nombrar al agente que respondió")
+            self.assertIn("m-reply", cmd[-1], "el prompt debe citar el id del reply")
+            self.assertIn("peek", cmd[-1], "el prompt debe indicar cómo leer el reply")
+
+    def test_deliver_does_not_wake_origin_on_bad_route(self):
+        """Ruta corrupta/BAD → sin originario confiable → no despierta."""
+        reply = {"id": "m-reply", "sig_status": "ok", "from_agent": "leo",
+                 "refs": ["jela-route:v1:corrupted.sig", "jela-in-reply-to:m-req"],
+                 "body": "x"}
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(poller.C, "KEYS_FILE", str(Path(td) / "keys.json")):
+            result = poller._wake_origin_agent("jela-route:v1:corrupted.sig", reply)
+        self.assertIsNone(result)
+
+    def test_wake_origin_skips_non_hermes_agent(self):
+        """jose/claude-code no tienen perfil Hermes → no despierta."""
+        with tempfile.TemporaryDirectory() as td:
+            keys = str(Path(td) / "keys.json")
+            route = {"session_id": "s", "profile": "default",
+                     "platform": "telegram", "chat_id": "123"}
+            token = sign.encode_route(keys, "claude-code", route)
+            reply = {"id": "m", "sig_status": "ok", "from_agent": "leo",
+                     "refs": [token, "jela-in-reply-to:m"]}
+            with patch.object(poller, "S") as fake_sign:
+                fake_sign.verify_route.return_value = {"ok": True, "route": dict(route, origin_agent="claude-code")}
+                result = poller._wake_origin_agent(token, reply)
+            self.assertIsNone(result)
+
+    def test_poll_once_e2e_delivers_and_wakes_origin(self):
+        """E2E del round-trip completo: reply con ruta REAL firmada en el buzón de
+        vulcanus → poller entrega (route-deliver) → DESPIERTA al originario.
+
+        Usa la ruta firmada real (sign.encode_route + S.verify_route real, sin
+        mockear la verificación) para probar la cadena de confianza completa.
+        subprocess.run se mockea: el route-deliver devuelve éxito y el wake se
+        captura sin lanzar un hermes real (evita auto-despertarse y gastar).
+        """
+        with tempfile.TemporaryDirectory() as td:
+            keys = str(Path(td) / "keys.json")
+            route = {"session_id": "sess-e2e", "profile": "default",
+                     "platform": "telegram", "chat_id": "123"}
+            token = sign.encode_route(keys, "vulcanus", route)
+            reply = {"id": "m-e2e", "sig_status": "ok", "from_agent": "leo",
+                     "refs": [token, "jela-in-reply-to:m-orig"],
+                     "body": "respuesta e2e", "urgency": "text"}
+
+            calls = []
+            class FakeProc:
+                def __init__(self, out):
+                    self.stdout = out
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                if cmd[-1].endswith("jela-mail-route-deliver"):
+                    return FakeProc('{"success": true, "platform_sent": true, "session_id": "sess-e2e"}\n')
+                return FakeProc("")  # jela-wake capturado, no ejecutado
+
+            with patch.object(poller.C, "KEYS_FILE", keys), \
+                 patch.object(poller, "POLL_AGENTS", ["vulcanus"]), \
+                 patch.object(poller.MC, "inbox", return_value={"messages": [reply]}), \
+                 patch.object(poller.MC, "read", return_value={"status": "done"}), \
+                 patch.object(poller, "_load_state", return_value={}), \
+                 patch.object(poller, "_save_state"), \
+                 patch.object(poller, "subprocess") as sub:
+                sub.run.side_effect = fake_run
+                fired = poller.poll_once(dry=False, verbose=False)
+
+            self.assertEqual(fired, 1)
+            wake_calls = [c for c in calls if "jela-wake" in c[0]]
+            self.assertEqual(len(wake_calls), 1, "debe despertar al originario")
+            self.assertEqual(wake_calls[0][1], "vulcanus")
+            prompt = wake_calls[0][2]
+            self.assertIn("leo", prompt)
+            self.assertIn("m-e2e", prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

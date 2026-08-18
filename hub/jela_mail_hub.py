@@ -13,8 +13,10 @@ Gate de seguridad:
 
 Rutas:
   GET  /health                      → {ok, agents, counts}
-  POST /send   {from,to,type,subject,body,refs,sig,attachments}  → {id, status, sig_status, attachments}
+  POST /send   {from,to,type,subject,body,refs,sig,attachments[,urgency,context]}
+                                       → {id, status, sig_status, attachments, urgency}
                                        attachments=[{name,mime,data(b64)[,sha256]}]
+                                       urgency: 'text'|'carta' — default 'carta' si falta
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, marca 'read' (PULL)
@@ -32,7 +34,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.5.2"
+VERSION = "2.6.0"
 
 # ── visibility timeout + re-entrega acotada ──────────────────────────────────
 # Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
@@ -112,8 +114,12 @@ def _mid(frm, to, mtype):
 
 
 def _row_meta(r):
-    return {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
-                              "created", "status", "sig_status", "urgency", "context")}
+    d = {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
+                           "created", "status", "sig_status", "urgency", "context")}
+    # filas anteriores a la columna (o DBs migradas a mano): NULL/vacío = carta
+    d["urgency"] = d["urgency"] or "carta"
+    d["context"] = d["context"] or ""
+    return d
 
 
 def _att_meta(db, msg_id):
@@ -307,20 +313,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error":
                     "buzón 'jose' retirado: usa 00 ATRIUM-JELA/0.Inbox vía jela-obsidian "
                     "o Telegram si es urgente"})
-            # ── urgency: obligatorio, text o carta ──
-            urgency = (b.get("urgency") or "").strip().lower()
+            # ── urgency: opcional, default 'carta' — un sender pre-2.6.0 que no manda
+            # el campo NO se rompe; si viene, solo se aceptan los dos modos ──
+            urgency = (b.get("urgency") or "").strip().lower() or "carta"
             if urgency not in ("text", "carta"):
                 return self._json(400, {"error":
-                    "urgency es obligatorio. Elige: 'carta' (el agente duerme, solo lo ve "
-                    "cuando el usuario inicia sesión) o 'text' (el agente despierta y lo "
-                    "procesa ahora)."})
-            # ── context: obligatorio, no vacío ──
+                    "urgency inválido. Usa 'carta' (input diferido: espera Fase 0) o "
+                    "'text' (input requerido: el poller despierta al agente ya)."})
+            # ── context: opcional. Exigirlo rompería todo sender desplegado (el CLI y
+            # los clientes de la finca mandan ""); el MCP lo exige como contrato de
+            # agente — el hub solo lo persiste y lo devuelve. ──
             context = (b.get("context") or "").strip()
-            if not context:
-                return self._json(400, {"error":
-                    "context es obligatorio. Incluye rutas de archivos, vaults, sesiones, "
-                    "o referencias JELA-Brain que el destinatario necesita para entender "
-                    "el mensaje sin tener que buscar."})
             msg = {"from": frm, "to": to, "type": b.get("type", "fyi"),
                    "subject": b.get("subject", ""), "body": b.get("body", "")}
             # ── adjuntos: decodificar, validar tamaño/conteo, recomputar sha256 ──
@@ -357,22 +360,26 @@ class Handler(BaseHTTPRequestHandler):
             refs_digest = hashlib.sha256(refs_json.encode("utf-8")).hexdigest()
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
+            # urgency entra al dedup: re-enviar el mismo texto en OTRO modo es otra
+            # intención (un 'text' correctivo no debe colapsar a la 'carta' previa)
             dedup = hashlib.sha256("|".join(
                 (frm, to, msg["type"], msg["subject"], msg["body"],
-                 msg["att_digest"] or "", refs_digest)).encode("utf-8")).hexdigest()
+                 msg["att_digest"] or "", refs_digest, urgency)).encode("utf-8")).hexdigest()
             mid = _mid(frm, to, msg["type"])
             with _LOCK, _db() as db:
                 # idempotencia: reenvío idéntico dentro de la ventana → mismo id
                 cutoff = (datetime.datetime.now()
                           - datetime.timedelta(seconds=DEDUP_WINDOW)).strftime("%Y-%m-%dT%H:%M:%S")
-                prev = db.execute("SELECT id,status,sig_status FROM messages "
+                prev = db.execute("SELECT id,status,sig_status,urgency FROM messages "
                                   "WHERE dedup=? AND created>=? ORDER BY created DESC",
                                   (dedup, cutoff)).fetchone()
                 if prev:
                     _log("send_dup", id=prev["id"], frm=frm, to=to)
                     return self._json(200, {"id": prev["id"], "status": prev["status"],
                                             "sig_status": prev["sig_status"],
-                                            "attachments": len(atts), "dup": True})
+                                            "attachments": len(atts),
+                                            "urgency": prev["urgency"] or "carta",
+                                            "dup": True})
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
                            "body,refs,sig,sig_status,created,status,dedup,urgency,context) "
                            "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?)",

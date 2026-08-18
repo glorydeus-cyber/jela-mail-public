@@ -35,7 +35,12 @@ mcp = FastMCP(
         "claude-code, jose, ignis, copiloto, cocuyo. NO existe 'claude' — el buzón de "
         "Claude Code es 'claude-code'. El hub NO valida destinatarios: un nombre "
         "fuera del roster crea un buzón fantasma que nadie revisa. Ante la duda, "
-        "confirma el roster vivo con jela_mail_health antes de enviar. ROUND-TRIP: "
+        "confirma el roster vivo con jela_mail_health antes de enviar. MODO DE ENVÍO "
+        "(parámetro urgency, SIEMPRE explícito): 'text' = INPUT REQUERIDO (el trabajo "
+        "actual necesita la respuesta; despierta al agente) · 'carta' = INPUT DIFERIDO "
+        "(para otro momento; espera la próxima sesión del agente). Si el humano no "
+        "especificó el modo, PREGÚNTALE antes de enviar — nunca asumas diferido. "
+        "ROUND-TRIP: "
         "cuando Jose diga 'llámalo', 'que revise' o espere respuesta en la sesión "
         "actual, NO uses jela_mail_send directamente: usa bin/jela-mail-call desde "
         "terminal para capturar la ruta Hermes firmada. Para responder un mensaje, "
@@ -69,8 +74,14 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
     instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
-    `urgency`: 'text' (despierta al agente, lo procesa ya) o 'carta' (se queda en el buzón,
-    el agente lo ve en Fase 0 cuando el usuario inicia sesión). REQUERIDO.
+    `urgency` = MODO DE ENVÍO. REQUERIDO Y EXPLÍCITO — dos modos (Jose, 2026-08-11):
+    'text' = INPUT REQUERIDO: tu trabajo actual necesita la respuesta del destinatario;
+    el poller lo despierta y lo procesa YA.
+    'carta' = INPUT DIFERIDO: trabajo para otro momento, no esperas respuesta ahora;
+    queda en el buzón hasta la próxima sesión del agente (Fase 0). OJO: a un agente sin
+    crons propios (p.ej. aurelius) NADIE lo despierta por una carta — puede esperar días.
+    Si el humano NO dijo qué modo quiere, PREGÚNTALE ANTES de enviar («¿necesitas su
+    respuesta ahora o lo dejo diferido?»). NUNCA asumas 'carta' en silencio.
     `context`: REQUERIDO. Rutas de archivos, vaults, sesiones (@session:...), o referencias
     JELA-Brain (source:..., table:..., query:...) que el destinatario necesita para entender
     el mensaje sin tener que buscar.

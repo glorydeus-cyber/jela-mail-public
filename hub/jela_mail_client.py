@@ -188,7 +188,7 @@ def main():
     s.add_argument("--from", dest="frm", required=True)
     s.add_argument("--to", required=True)
     s.add_argument("--type", default="fyi")
-    s.add_argument("--urgency", default="carta", help="text (despierta) o carta (espera Fase 0)")
+    s.add_argument("--urgency", default="carta", help="MODO: text=INPUT REQUERIDO (despierta, respuesta ya) | carta=INPUT DIFERIDO (espera Fase 0). Si el humano no especificó modo, PREGUNTA antes de enviar")
     s.add_argument("--context", default="", help="rutas, vaults, sesiones o referencias JELA-Brain")
     s.add_argument("--subject", default="")
     s.add_argument("--body", default="")
