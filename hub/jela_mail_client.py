@@ -10,7 +10,7 @@ CLI:
   python jela_mail_client.py send  --from leo --to lumina --type review-request \
                                     --subject "..." --body "..." [--ref R]
   python jela_mail_client.py inbox --agent lumina [--status unread|all]
-  python jela_mail_client.py check --agent lumina        # PULL (marca read)
+  python jela_mail_client.py check --agent lumina        # PULL (marca done: leer=leído)
   python jela_mail_client.py read  --id <id>             # completo, marca done
 """
 import json, os, sys, argparse, base64, hashlib, mimetypes, datetime

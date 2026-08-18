@@ -19,7 +19,7 @@ Rutas:
                                        urgency: 'text'|'carta' — default 'carta' si falta
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
-  POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, marca 'read' (PULL)
+  POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
   POST /read   {id[,agent]}         → mensaje completo + metadata de adjuntos, lo marca 'done'
   GET  /attachment?id=<att_id>      → bytes del adjunto (b64), NO consume
 
@@ -34,9 +34,12 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
-# ── visibility timeout + re-entrega acotada ──────────────────────────────────
+# ── visibility timeout + re-entrega acotada (SOLO ACK explícito) ─────────────
+# El PULL (/check) marca 'done' directamente (leer=leído, v2.6.1). Este bloque
+# de re-entrega queda únicamente para mensajes consumidos por vías que NO ackean
+# a 'done' (p.ej. un /read fallido a mitad o un flujo heredado que deja 'read').
 # Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
 # considera perdido tras VISIBILITY_TIMEOUT segundos y se re-entrega (vuelve a
 # 'unread') hasta MAX_DELIVERIES veces; luego pasa al estado terminal 'stuck'
@@ -405,11 +408,16 @@ class Handler(BaseHTTPRequestHandler):
                                   "ORDER BY created", (agent,)).fetchall()
                 ids = [r["id"] for r in rows]
                 if ids:
-                    now = time.time()
-                    db.executemany(
-                        "UPDATE messages SET status='read', claimed_at=?, "
-                        "deliveries=deliveries+1 WHERE id=?",
-                        [(now, i) for i in ids])
+                    # v2.6.1 — PULL = leer = LEÍDO. /check devuelve el cuerpo COMPLETO
+                    # (_row_full), así que el agente que lo recibe YA lo leyó: se marca
+                    # 'done' directamente, sin pasar por 'read' ni re-entrega. Esto
+                    # elimina los 'stuck' falsos (la re-entrega acotada era herencia
+                    # estilo SQS pensada para agentes que se caen a mitad, pero el
+                    # cuerpo ya viajó en esta misma respuesta — re-entregarlo no
+                    # recupera nada y solo vuelve a despertar al agente con algo que
+                    # ya vio). El visibility timeout queda SOLO para vías que no ackean.
+                    db.executemany("UPDATE messages SET status='done', claimed_at=NULL "
+                                   "WHERE id=?", [(i,) for i in ids])
                     db.commit()
                 msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
             if ids:
