@@ -61,13 +61,30 @@ def health():
 
 
 def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
-         urgency="carta", context=""):
+         urgency="text", context=""):
     """attachments: lista de RUTAS a archivos del disco (se leen y firman con el mensaje).
     urgency: 'text' (despierta al agente) o 'carta' (espera a Fase 0).
     context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita."""
+    urgency = (urgency or "text").strip().lower()
+    # REGLA DURA (Jose, 2026-08-21): TEXTO = default de la casa — despierta y hace fluir la
+    # vida. La única excepción estructural es claude-code: no tiene poller ni round-trip,
+    # así que enviarle es SIEMPRE carta/fire-and-forget. Además los audits SIEMPRE salen
+    # 'text' salvo claude-code — el destinatario debe despertarse y responder ya, no
+    # esperar a su Fase 0. El modelo no decide esto: lo fuerza el código, porque la
+    # doctrina escrita no se seguía.
+    forced = False
+    if to.lower() == "claude-code":
+        # claude-code no tiene poller ni round-trip → fire-and-forget puro, siempre.
+        if urgency != "carta":
+            urgency = "carta"
+            forced = True
+    elif mtype in ("review-request", "review-verdict"):
+        if urgency != "text":
+            urgency = "text"
+            forced = True
     msg = {"from": frm.lower(), "to": to.lower(), "type": mtype,
            "subject": subject or "", "body": body or "",
-           "urgency": urgency.strip().lower(), "context": context.strip()}
+           "urgency": urgency, "context": context.strip()}
     atts = _build_attachments(attachments)
     # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
     msg["att_digest"] = S.attach_digest(atts)
@@ -76,7 +93,16 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     payload.pop("att_digest", None)          # el hub lo recomputa; no viaja
     if atts:
         payload["attachments"] = atts
-    return _req("POST", "/send", payload, timeout=120)
+    result = _req("POST", "/send", payload, timeout=120)
+    if forced:
+        result["urgency_forced"] = True
+        if to.lower() == "claude-code":
+            result["urgency_forced_reason"] = (
+                "claude-code sin poller ni round-trip: siempre carta/fire-and-forget")
+        else:
+            result["urgency_forced_reason"] = (
+                "audit (review-request/review-verdict) siempre text")
+    return result
 
 
 def attachment(att_id):
@@ -152,12 +178,13 @@ def peek(mid):
 
 
 def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
-          attachments=None):
+          attachments=None, urgency="text"):
     """Responde a un mensaje y hereda mecánicamente su ruta/correlación.
 
     El destino se toma del remitente original, nunca del modelo. El original se
     marca done SOLO después de que /send confirma éxito (fail-safe ante red caída).
-    """
+    urgency: 'text' (despierta) o 'carta' (espera Fase 0) — la regla dura de los
+    audits se aplica dentro de send()."""
     original = peek(original_id)
     if original.get("error"):
         return original
@@ -169,7 +196,7 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     # dedup estable sin perder orden
     inherited = list(dict.fromkeys(str(x) for x in inherited if str(x)))
     result: dict = send(sender, original.get("from_agent", ""), mtype, subject, body,
-                        inherited, attachments)
+                        inherited, attachments, urgency)
     if not result.get("error"):
         ack = read(original_id)
         result["original_acked"] = ack.get("status") == "done"
@@ -188,7 +215,7 @@ def main():
     s.add_argument("--from", dest="frm", required=True)
     s.add_argument("--to", required=True)
     s.add_argument("--type", default="fyi")
-    s.add_argument("--urgency", default="carta", help="MODO: text=INPUT REQUERIDO (despierta, respuesta ya) | carta=INPUT DIFERIDO (espera Fase 0). Si el humano no especificó modo, PREGUNTA antes de enviar")
+    s.add_argument("--urgency", default="text", help="MODO: text=INPUT REQUERIDO (default de la casa, despierta y espera respuesta) | carta=INPUT DIFERIDO (espera Fase 0). claude-code SIEMPRE es carta (sin poller). Si el humano no especificó modo, TEXTO por defecto.")
     s.add_argument("--context", default="", help="rutas, vaults, sesiones o referencias JELA-Brain")
     s.add_argument("--subject", default="")
     s.add_argument("--body", default="")

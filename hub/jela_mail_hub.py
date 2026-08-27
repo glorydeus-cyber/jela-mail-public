@@ -16,7 +16,7 @@ Rutas:
   POST /send   {from,to,type,subject,body,refs,sig,attachments[,urgency,context]}
                                        → {id, status, sig_status, attachments, urgency}
                                        attachments=[{name,mime,data(b64)[,sha256]}]
-                                       urgency: 'text'|'carta' — default 'carta' si falta
+                                       urgency: 'text'|'carta' — default 'text' si falta
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
@@ -90,7 +90,7 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN dedup TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dedup ON messages(dedup)")
     if "urgency" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN urgency TEXT NOT NULL DEFAULT 'carta'")
+        conn.execute("ALTER TABLE messages ADD COLUMN urgency TEXT NOT NULL DEFAULT 'text'")
     if "context" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN context TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
@@ -316,9 +316,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error":
                     "buzón 'jose' retirado: usa 00 ATRIUM-JELA/0.Inbox vía jela-obsidian "
                     "o Telegram si es urgente"})
-            # ── urgency: opcional, default 'carta' — un sender pre-2.6.0 que no manda
-            # el campo NO se rompe; si viene, solo se aceptan los dos modos ──
-            urgency = (b.get("urgency") or "").strip().lower() or "carta"
+            # ── urgency: opcional, default 'text' — un sender pre-2.6.0 que no manda
+            # el campo cae a text (despierta), que es el default de la casa desde
+            # 2026-08-21; si viene, solo se aceptan los dos modos ──
+            urgency = (b.get("urgency") or "").strip().lower() or "text"
             if urgency not in ("text", "carta"):
                 return self._json(400, {"error":
                     "urgency inválido. Usa 'carta' (input diferido: espera Fase 0) o "

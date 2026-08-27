@@ -34,8 +34,8 @@ echo "version: $V"
 case "$V" in 2.5.*|"") echo "FALLO: el hub desplegado no tiene el arreglo (necesita >= 2.6.0)"; fail=1;; esac
 
 echo
-echo "== (a) send --urgency text  →  read devuelve 'text' =="
-IDA=$(python3 "$CLI" send --from claude-code --to claude-code --type fyi \
+echo "== (a) send --urgency text  →  read devuelve 'text' (a ignis: sin poller Mac, no despierta) =="
+IDA=$(python3 "$CLI" send --from claude-code --to ignis --type fyi \
         --subject "e2e urgency $STAMP" --body t --urgency text | campo id)
 echo "id: $IDA"
 chk "read.urgency (text)" "text" "$(python3 "$CLI" read --id "$IDA" | campo urgency)"
@@ -48,13 +48,20 @@ echo "id: $IDB"
 chk "read.urgency (carta)" "carta" "$(python3 "$CLI" read --id "$IDB" | campo urgency)"
 
 echo
-echo "== (b2) el camino que LEE el poller: /inbox?full=1 trae urgency =="
-IDC=$(python3 "$CLI" send --from claude-code --to claude-code --type fyi \
+echo "== (b2) el camino que LEE el poller: /inbox?full=1 trae urgency (a ignis) =="
+IDC=$(python3 "$CLI" send --from claude-code --to ignis --type fyi \
         --subject "e2e inbox $STAMP" --body t --urgency text | campo id)
-UI=$(python3 "$CLI" inbox --agent claude-code --full \
+UI=$(python3 "$CLI" inbox --agent ignis --full \
      | python3 -c "import json,sys; m=[x for x in json.load(sys.stdin)['messages'] if x['id']=='$IDC']; print(m[0]['urgency'] if m else 'SIN-MENSAJE')")
 chk "inbox-full.urgency" "text" "$UI"
 python3 "$CLI" read --id "$IDC" >/dev/null   # ACK: no dejar basura en la cola
+
+echo
+echo "== (d) REGLA DURA (2026-08-21): claude-code SIEMPRE carta, aunque pidas text =="
+IDD=$(python3 "$CLI" send --from claude-code --to claude-code --type fyi \
+        --subject "e2e cc-carta $STAMP" --body t --urgency text | campo id)
+UD=$(python3 "$CLI" read --id "$IDD" | campo urgency)
+chk "claude-code.urgency (carta)" "carta" "$UD"
 
 if [ "$CON_WAKE" = "1" ]; then
   echo
