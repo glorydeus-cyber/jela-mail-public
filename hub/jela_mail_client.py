@@ -229,6 +229,7 @@ def main():
     rp.add_argument("--id", required=True, help="id del mensaje original")
     rp.add_argument("--from", dest="frm", required=True)
     rp.add_argument("--type", default="fyi")
+    rp.add_argument("--urgency", default="text", help="MODO: text=INPUT REQUERIDO (default: una respuesta suele esperarse, por eso reply nace en text) | carta=INPUT DIFERIDO (espera Fase 0). La REGLA DURA de send() sigue mandando: a claude-code SIEMPRE carta, los audits SIEMPRE text — y lo declara con urgency_forced.")
     rp.add_argument("--subject", default="")
     rp.add_argument("--body", default="")
     rp.add_argument("--body-file")
@@ -248,7 +249,7 @@ def main():
         if a.body_file:
             with open(a.body_file, encoding="utf-8") as f:
                 body = f.read()
-        _pp(reply(a.id, a.frm, a.type, a.subject, body, a.ref, a.attach))
+        _pp(reply(a.id, a.frm, a.type, a.subject, body, a.ref, a.attach, a.urgency))
     elif a.cmd == "attachment": _pp(attachment(a.id))
     elif a.cmd == "download": _pp(download(a.id, a.out))
 
