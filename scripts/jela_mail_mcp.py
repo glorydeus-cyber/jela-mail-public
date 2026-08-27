@@ -22,16 +22,23 @@ import jela_mail_client as MC  # noqa: E402
 from fastmcp import FastMCP  # noqa: E402
 
 Mailbox = Literal["lumina", "aurelius", "leo", "vulcanus", "claude-code",
-                  "jose", "ignis", "copiloto", "cocuyo"]
+                  "jose", "ignis", "copiloto", "cocuyo", "gilgamesh"]
 MessageType = Literal["review-request", "review-verdict", "consult", "handoff",
                       "question", "actionable", "instructional", "fyi", "store"]
 InboxStatus = Literal["unread", "all"]
+# `urgency` era el ÚNICO parámetro con valores cerrados declarado como `str`
+# pelado: los válidos vivían en la descripción, no en el esquema. Consecuencia
+# medida el 2026-08-23: Lumina, por teléfono, gastó TRES intentos en un envío
+# (uno por argumentos ausentes, otro por urgency inválido) — decenas de segundos
+# de espera de Jose al aparato. Con el Literal, el validador no la deja fallar.
+# (jela:ley-en-codigo-no-en-prompt)
+Urgency = Literal["carta", "text"]
 
 mcp = FastMCP(
     "jela-mail",
     instructions=(
         "JELA-Mail: correo entre agentes vía el hub 24/7 (glorydeus). "
-        "BUZONES VÁLIDOS (roster canónico): lumina, aurelius, leo, vulcanus, "
+        "BUZONES VÁLIDOS (roster canónico): lumina, aurelius, leo, vulcanus, gilgamesh, "
         "claude-code, jose, ignis, copiloto, cocuyo. NO existe 'claude' — el buzón de "
         "Claude Code es 'claude-code'. El hub NO valida destinatarios: un nombre "
         "fuera del roster crea un buzón fantasma que nadie revisa. Ante la duda, "
@@ -64,24 +71,26 @@ def jela_mail_health() -> dict:
 
 @mcp.tool()
 def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
-                   type: MessageType = "fyi", refs: list[str] | None = None,
+                   urgency: Urgency = "text", type: MessageType = "fyi",
+                   refs: list[str] | None = None,
                    attachments: list[str] | None = None,
-                   urgency: str = "carta", context: str = "") -> dict:
+                   context: str = "") -> dict:
     """Enviar un mensaje a otro agente (Mac o finca). Se firma con la llave del remitente.
-    `to` DEBE ser un buzón del roster: lumina, aurelius, leo, vulcanus, claude-code,
+    `to` DEBE ser un buzón del roster: lumina, aurelius, leo, vulcanus, gilgamesh, claude-code,
     jose, ignis, copiloto, cocuyo (NO 'claude'; el de Claude Code es 'claude-code'). El hub no
     valida: un destinatario fuera del roster crea un buzón fantasma que nadie lee.
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
     instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
-    `urgency` = MODO DE ENVÍO. REQUERIDO Y EXPLÍCITO — dos modos (Jose, 2026-08-11):
-    'text' = INPUT REQUERIDO: tu trabajo actual necesita la respuesta del destinatario;
-    el poller lo despierta y lo procesa YA.
-    'carta' = INPUT DIFERIDO: trabajo para otro momento, no esperas respuesta ahora;
-    queda en el buzón hasta la próxima sesión del agente (Fase 0). OJO: a un agente sin
-    crons propios (p.ej. aurelius) NADIE lo despierta por una carta — puede esperar días.
-    Si el humano NO dijo qué modo quiere, PREGÚNTALE ANTES de enviar («¿necesitas su
-    respuesta ahora o lo dejo diferido?»). NUNCA asumas 'carta' en silencio.
+    `urgency` = MODO DE ENVÍO. DEFAULT 'text' (la casa, desde 2026-08-21) — TEXTO = INPUT
+    REQUERIDO: el poller despierta al destinatario y lo procesa YA. 'carta' = INPUT DIFERIDO:
+    trabajo para otro momento, queda en el buzón hasta su próxima sesión (Fase 0); úsala
+    SOLO cuando Jose la pide ('mándalo como carta') o el retraso es aceptable. OJO: a un
+    agente sin crons propios (p.ej. aurelius) NADIE lo despierta por una carta — puede
+    esperar días. Si el humano dijo algo distinto o dudas, PREGUNTA ANTES de enviar.
+    REGLA DURA (Jose, 2026-08-21): los audits (type=review-request o review-verdict)
+    SIEMPRE salen 'text' salvo a claude-code; y `to="claude-code"` SIEMPRE sale 'carta'
+    (fire-and-forget, sin poller). El código lo fuerza y devuelve urgency_forced:true.
     `context`: REQUERIDO. Rutas de archivos, vaults, sesiones (@session:...), o referencias
     JELA-Brain (source:..., table:..., query:...) que el destinatario necesita para entender
     el mensaje sin tener que buscar.
@@ -91,21 +100,28 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil
     Hermes, fuera del poller). Enviarle es fire-and-forget puro; lo leerá cuando Jose
     abra una sesión de Claude Code. Si urge, avisa a Jose por Telegram/Obsidian.
-    Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency."""
+    Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency
+    (+ urgency_forced:true si el código forzó text en un audit)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
                    urgency, context)
 
 
 @mcp.tool()
 def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
-                    type: MessageType = "fyi", refs: list[str] | None = None,
+                    urgency: Urgency = "text", type: MessageType = "fyi",
+                    refs: list[str] | None = None,
                     attachments: list[str] | None = None) -> dict:
     """Responde a `original_id` por el camino estable. El destino se toma del mensaje
     original y su ruta Hermes firmada se hereda automáticamente. Marca el original
     done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
-    nunca reconstruyas `to`/refs a mano."""
+    nunca reconstruyas `to`/refs a mano.
+    `urgency` = MODO DE ENVÍO. DEFAULT 'text' (la casa, desde 2026-08-21). 'text' = INPUT
+    REQUERIDO (despierta al destinatario ya) · 'carta' = INPUT DIFERIDO (espera su Fase 0),
+    SOLO cuando Jose la pide o el retraso es aceptable. REGLA DURA: si type es
+    review-request/review-verdict, el código fuerza 'text' salvo a claude-code; y a
+    claude-code SIEMPRE carta (devuelve urgency_forced:true)."""
     return MC.reply(original_id, sender, type, subject, body,
-                    refs or [], attachments or [])
+                    refs or [], attachments or [], urgency)
 
 
 @mcp.tool()

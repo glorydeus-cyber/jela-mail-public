@@ -34,7 +34,7 @@ REPLY_PREFIX = "jela-in-reply-to:"
 
 # agentes a servir en ESTA máquina (override por env JELA_MAIL_POLL_AGENTS="a,b")
 POLL_AGENTS = [a.strip() for a in os.environ.get(
-    "JELA_MAIL_POLL_AGENTS", "lumina,aurelius,leo,vulcanus").split(",") if a.strip()]
+    "JELA_MAIL_POLL_AGENTS", "lumina,aurelius,leo,vulcanus,gilgamesh").split(",") if a.strip()]
 COOLDOWN = int(os.environ.get("JELA_MAIL_POLL_COOLDOWN", "300"))   # seg entre despertares del mismo agente
 INTERVAL = int(os.environ.get("JELA_MAIL_POLL_INTERVAL", "60"))    # seg entre pasadas en --daemon
 WAKE_TIMEOUT = int(os.environ.get("JELA_MAIL_WAKE_TIMEOUT", "900"))  # seg max por despertar (tareas largas: Vulcanus diagnostica)

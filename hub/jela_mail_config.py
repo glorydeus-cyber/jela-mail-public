@@ -43,7 +43,7 @@ TOKEN_FILE = _expand(_get("token_file", os.path.join(STATE_DIR, "hub-token")))
 # ── roster (Mac + finca) ─────────────────────────────────────────────────────
 AGENTS = _OVERLAY.get("agents", [
     "lumina", "aurelius", "leo", "vulcanus", "claude-code", "jose",
-    "ignis", "copiloto",
+    "ignis", "copiloto", "gilgamesh",
 ])
 
 # ── adjuntos ─────────────────────────────────────────────────────────────────
