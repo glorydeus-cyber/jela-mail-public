@@ -34,7 +34,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 
 # ── visibility timeout + re-entrega acotada (SOLO ACK explícito) ─────────────
 # El PULL (/check) marca 'done' directamente (leer=leído, v2.6.1). Este bloque
