@@ -78,16 +78,37 @@ class SessionRoutingTests(unittest.TestCase):
         read.assert_not_called()
 
     def test_hub_full_shape_contains_body_refs_without_consuming(self):
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        conn.execute("CREATE TABLE messages(id TEXT,from_agent TEXT,to_agent TEXT,mtype TEXT,subject TEXT,body TEXT,refs TEXT,sig_status TEXT,created TEXT,status TEXT)")
-        conn.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                     ("m", "a", "b", "fyi", "s", "body", json.dumps(["r"]), "ok", "now", "unread"))
-        row = conn.execute("SELECT * FROM messages").fetchone()
-        full = hub._row_full(row, [])
-        self.assertEqual(full["body"], "body")
-        self.assertEqual(full["refs"], ["r"])
-        self.assertEqual(full["status"], "unread")
+        # El esquema NO se escribe a mano: se pide al propio hub. El CREATE TABLE
+        # duplicado se quedó sin `urgency` ni `context` cuando v2.6.0 las añadió, y
+        # `_row_meta` reventaba con IndexError (cabo jela-mail-suite-roja-en-head).
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(hub.C, "DB_PATH", str(Path(td) / "hub.db")):
+            with hub._db() as conn:
+                conn.execute(
+                    "INSERT INTO messages(id,from_agent,to_agent,mtype,subject,body,"
+                    "refs,sig_status,created,status) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("m", "a", "b", "fyi", "s", "body", json.dumps(["r"]), "ok",
+                     "now", "unread"))
+                conn.commit()
+                row = conn.execute("SELECT * FROM messages").fetchone()
+                full = hub._row_full(row, [])
+                self.assertEqual(full["body"], "body")
+                self.assertEqual(full["refs"], ["r"])
+                self.assertEqual(full["status"], "unread")
+                # La razón por la que este test estaba en rojo: `_row_meta` exige
+                # `urgency` y `context`, columnas de v2.6.0 que el CREATE TABLE a mano
+                # no tenía. La columna trae DEFAULT 'text'.
+                self.assertEqual(full["urgency"], "text")
+                self.assertEqual(full["context"], "")
+        # El fallback de `_row_meta` (NULL = carta) es para DBs migradas a mano: la
+        # columna real es NOT NULL DEFAULT 'text', así que por SQL esa rama es
+        # inalcanzable. Se ejercita donde vive, sobre la función.
+        fila_vieja = {"id": "v", "from_agent": "a", "to_agent": "b", "mtype": "fyi",
+                      "subject": "s", "created": "now", "status": "unread",
+                      "sig_status": "ok", "urgency": None, "context": None}
+        self.assertEqual(hub._row_meta(fila_vieja)["urgency"], "carta",
+                         "una fila anterior a la columna urgency se lee como carta")
+        self.assertEqual(hub._row_meta(fila_vieja)["context"], "")
 
     def test_hub_full_http_is_non_consuming(self):
         with tempfile.TemporaryDirectory() as td, \
@@ -169,7 +190,11 @@ class SessionRoutingTests(unittest.TestCase):
         self.assertEqual(fired, 1)
         wake.assert_not_called()
 
-        request = dict(routed_reply, id="req", refs=["jela-route:v1:x.y"])
+        # `urgency="text"` es OBLIGATORIO desde la REGLA DURA (commit ccaea29): el
+        # poller solo despierta con TEXTO. El fixture no lo traía y por eso este test
+        # llevaba en rojo desde entonces.
+        request = dict(routed_reply, id="req", refs=["jela-route:v1:x.y"],
+                       urgency="text")
         with patch.object(poller.MC, "inbox", return_value={"messages": [request]}), \
              patch.object(poller, "POLL_AGENTS", ["vulcanus"]), \
              patch.object(poller, "_load_state", return_value={}), \
@@ -177,6 +202,22 @@ class SessionRoutingTests(unittest.TestCase):
              patch.object(poller, "_wake_cmd", return_value=["noop", "prompt"]) as wake:
             poller.poll_once(dry=True, verbose=False)
         wake.assert_called_once()
+
+    def test_una_carta_no_despierta_a_nadie(self):
+        """La otra mitad de la REGLA DURA, que no tenía prueba.
+
+        `text` despierta (arriba). `carta` NO: espera a la Fase 0 del agente. Sin esta
+        prueba, romper el gate del poller dejaría la suite en verde.
+        """
+        carta = {"id": "carta-1", "sig_status": "ok", "from_agent": "claude-code",
+                 "refs": ["jela-route:v1:x.y"], "body": "sin prisa", "urgency": "carta"}
+        with patch.object(poller.MC, "inbox", return_value={"messages": [carta]}), \
+             patch.object(poller, "POLL_AGENTS", ["vulcanus"]), \
+             patch.object(poller, "_load_state", return_value={}), \
+             patch.object(poller, "_save_state"), \
+             patch.object(poller, "_wake_cmd", return_value=["noop", "prompt"]) as wake:
+            poller.poll_once(dry=True, verbose=False)
+        wake.assert_not_called()
 
     def test_deliver_wakes_origin_agent_on_success(self):
         """Fase C: un reply enrutado y entregado DESPIERTA al agente originario."""

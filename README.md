@@ -79,10 +79,20 @@ Nunca reconstruir `to` o `refs` manualmente. `reply` copia la ruta firmada y añ
 ## Pruebas
 
 ```bash
-~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
+~/Developer/JELA-Corpus/brain/JELA-BRAIN/.venv/bin/python -m unittest discover -s tests
 ```
 
-La suite cubre firma/tamper, captura fail-closed, reply/ACK, HTTP `full=1`, peek no consumidor, dedup por ruta y separación reply/request en el poller.
+**Ese intérprete y no otro:** es el mismo venv que corre el MCP `jela-mail` en
+producción, y el único con `fastmcp`. Con `python3` pelado —o con el venv de
+`hermes-agent`, que es lo que decía este README hasta el 2026-08-27—
+`test_enum_contracts` **no se ejecuta**: sale como un error de carga que esconde sus
+cinco aserciones de contrato. Por eso la suite pasó nueve días en rojo sin que nadie
+lo viera. Ahora el propio test aborta con el comando correcto en el mensaje.
+
+La suite (21 pruebas) cubre firma/tamper, captura fail-closed, reply/ACK, HTTP
+`full=1`, peek no consumidor, dedup por ruta, separación reply/request en el poller,
+**las dos mitades de la REGLA DURA de `urgency`** (texto despierta, carta no) y que el
+roster del MCP no se quede atrás del que acepta el hub.
 
 ## Seguridad
 

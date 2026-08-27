@@ -5,10 +5,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import jela_mail_mcp as mail  # noqa: E402
+try:
+    import jela_mail_mcp as mail  # noqa: E402
+except ModuleNotFoundError as e:  # pragma: no cover
+    # Un ModuleNotFoundError pelado aquí sale como UN error de carga y esconde las
+    # CINCO aserciones de contrato que hay debajo. Así estuvo esta suite en rojo
+    # desde el 2026-08-26 sin que nadie lo notara: parecía un fallito, eran cinco.
+    raise SystemExit(
+        f"\n[SUITE NO EJECUTADA] falta '{e.name}' en este intérprete.\n"
+        "Esta suite necesita el MISMO venv que corre el MCP en producción:\n"
+        "  ~/Developer/JELA-Corpus/brain/JELA-BRAIN/.venv/bin/python "
+        "-m unittest discover -s tests\n"
+        "Correrla con `python3` pelado NO la ejecuta: la salta fingiendo un error menor.\n")
 
-MAILBOXES = ["lumina", "aurelius", "leo", "vulcanus", "claude-code",
-             "jose", "ignis", "copiloto", "cocuyo"]
+# El roster NO se escribe aquí: se LEE de la fuente. Un roster escrito dos veces
+# envejece dos veces — así fue como `gilgamesh` entró al código el 2026-08-26 y esta
+# suite se quedó en rojo sin que nadie lo viera (cabo jela-mail-suite-roja-en-head).
+MAILBOXES = list(mail.Mailbox.__args__)
 TYPES = ["review-request", "review-verdict", "consult", "handoff", "question",
          "actionable", "instructional", "fyi", "store"]
 
@@ -31,6 +44,20 @@ class MailEnumContracts(unittest.TestCase):
             self.assertEqual(self.tools[tool]["properties"]["type"]["enum"], TYPES)
         self.assertEqual(self.tools["jela_mail_inbox"]["properties"]["status"]["enum"],
                          ["unread", "all"])
+
+
+    def test_el_mcp_no_se_queda_atras_del_roster_del_hub(self):
+        """El fallo de clase: un buzón entra al hub y nadie lo añade al MCP.
+
+        Comparar el enum contra una lista escrita a mano no lo detecta (la lista a
+        mano envejece igual). Se compara contra `hub/jela_mail_config.AGENTS`, que es
+        lo que el hub acepta de verdad.
+        """
+        sys.path.insert(0, str(ROOT / "hub"))
+        import jela_mail_config as C  # noqa: E402
+        faltan = [a for a in C.AGENTS if a not in MAILBOXES]
+        self.assertEqual(faltan, [],
+                         f"buzones que el hub acepta y el MCP no declara: {faltan}")
 
 
 if __name__ == "__main__":
