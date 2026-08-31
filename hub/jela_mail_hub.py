@@ -13,10 +13,14 @@ Gate de seguridad:
 
 Rutas:
   GET  /health                      → {ok, agents, counts}
-  POST /send   {from,to,type,subject,body,refs,sig,attachments[,urgency,context]}
-                                       → {id, status, sig_status, attachments, urgency}
+  POST /send   {from,to,type,subject,body,refs,sig,attachments[,urgency,context,continuar]}
+                                       → {id, status, sig_status, attachments, urgency, saltos}
                                        attachments=[{name,mime,data(b64)[,sha256]}]
                                        urgency: 'text'|'carta' — default 'text' si falta
+                                       continuar: motivo FIRMADO para hilos hondos —
+                                       gate de continuación: >2 saltos entre agentes
+                                       exige motivo de sustancia (422 si falta o es
+                                       acuse); >20 saltos degrada a carta
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
@@ -34,7 +38,62 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.7.0"
+VERSION = "2.8.0"
+
+# ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
+# Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
+# toda la noche (caso vivo: gilgamesh↔vulcanus 2026-08-30/31, ~700 mensajes,
+# el reply de cierre del turno viajaba aunque dijera «hilo detenido»). La cura
+# no es doctrina sino código: los 2 primeros saltos de un hilo fluyen libres
+# (push normal); del salto 3 en adelante el hub RECHAZA la respuesta salvo que
+# venga con `continuar` — un motivo FIRMADO de sustancia («continuar X porque
+# quedó pendiente Y»). Un acuse no sostiene un hilo. Jose queda exento: un
+# humano no hace eco. Y aun con motivo válido, pasado GATE_TECHO_CARTA el
+# mensaje se degrada a 'carta' (se entrega, pero ya no despierta a nadie): un
+# modelo que aprenda a fabricar motivos tampoco puede sostener el bucle.
+GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "2"))
+GATE_TECHO_CARTA = int(os.environ.get("JELA_MAIL_GATE_TECHO_CARTA", "20"))
+
+# LISTA NEGATIVA (sin contraejemplo, un «SIEMPRE» repetido gana): el motivo se
+# rechaza SOLO si EMPIEZA por un acuse — mismo contrato que _ACUSES_DEL_GATEWAY
+# del adaptador. Un motivo real que MENCIONE «recibido» más adentro pasa.
+_ACUSES_NO_MOTIVO = (
+    "recibido", "recibí", "recibi", "entendido", "enterado", "gracias",
+    "ok", "okay", "vale", "ack", "confirmado", "confirmo", "de acuerdo",
+    "perfecto", "listo", "noted", "acknowledged", "got it", "roger",
+    "hilo detenido", "sin más", "sin mas", "nada más", "nada mas",
+)
+# El motivo debe decir POR QUÉ se levanta el hilo otra vez: sin conector causal
+# o de pendiente, es un acuse con más palabras.
+_CAUSALES_MOTIVO = (
+    "porque", "pendiente", "falta", "queda", "quedó", "quedo", "para que",
+    "sin resolver", "todavía", "todavia", "aún", "aun no", "because",
+    "pending", "remains", "so that", "unresolved",
+)
+
+
+def _gate_continuar(motivo, saltos):
+    """Veredicto del gate de continuación. None = pasa; str = error que se
+    devuelve al remitente (422). El mensaje de error ES el camino correcto:
+    dice exactamente qué firmar para seguir — o que el silencio cierra."""
+    m = (motivo or "").strip()
+    ayuda = (
+        f"Este hilo lleva {saltos} respuestas encadenadas (libres: {GATE_SALTOS_LIBRES}). "
+        "Para continuar firma continuar='continuar <qué> porque <qué quedó pendiente>'. "
+        "Si no queda trabajo pendiente, NO respondas: el silencio cierra el hilo."
+    )
+    if not m:
+        return f"gate de continuación: falta el motivo. {ayuda}"
+    low = m.lower().lstrip("⏹️⚡✅🔁📩 .:;,-—*\"'«»()[]")
+    if any(low.startswith(a) for a in _ACUSES_NO_MOTIVO):
+        return (f"gate de continuación: el motivo empieza como un acuse "
+                f"('{m[:40]}'). Un acuse no sostiene un hilo de {saltos} saltos. {ayuda}")
+    if len(m) < 25:
+        return f"gate de continuación: motivo demasiado corto para {saltos} saltos. {ayuda}"
+    if not any(c in low for c in _CAUSALES_MOTIVO):
+        return ("gate de continuación: el motivo no dice POR QUÉ (falta 'porque', "
+                f"'pendiente', 'falta' o equivalente). {ayuda}")
+    return None
 
 # ── visibility timeout + re-entrega acotada (SOLO ACK explícito) ─────────────
 # El PULL (/check) marca 'done' directamente (leer=leído, v2.6.1). Este bloque
@@ -93,6 +152,8 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN urgency TEXT NOT NULL DEFAULT 'text'")
     if "context" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN context TEXT NOT NULL DEFAULT ''")
+    if "continuar" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN continuar TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -118,10 +179,12 @@ def _mid(frm, to, mtype):
 
 def _row_meta(r):
     d = {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
-                           "created", "status", "sig_status", "urgency", "context")}
+                           "created", "status", "sig_status", "urgency", "context",
+                           "continuar")}
     # filas anteriores a la columna (o DBs migradas a mano): NULL/vacío = carta
     d["urgency"] = d["urgency"] or "carta"
     d["context"] = d["context"] or ""
+    d["continuar"] = d["continuar"] or ""
     return d
 
 
@@ -362,13 +425,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "refs debe ser lista de strings"})
             refs_json = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
             refs_digest = hashlib.sha256(refs_json.encode("utf-8")).hexdigest()
+            # ── gate de continuación: la profundidad del hilo se cuenta por los
+            # marcadores jela-in-reply-to que reply() hereda y appenda ──
+            saltos = sum(1 for x in refs if x.startswith("jela-in-reply-to:"))
+            continuar = (b.get("continuar") or "").strip()
+            if continuar:
+                msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
+            urgency_demoted = False
+            if saltos > GATE_SALTOS_LIBRES and frm != "jose":
+                veredicto = _gate_continuar(continuar, saltos)
+                if veredicto:
+                    _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
+                         motivo=continuar[:80], rechazo=True)
+                    return self._json(422, {"error": veredicto,
+                                            "gate": "continuacion", "saltos": saltos})
+                if saltos > GATE_TECHO_CARTA and urgency == "text":
+                    # techo duro: se entrega, pero ya no despierta a nadie
+                    urgency = "carta"
+                    urgency_demoted = True
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
             # urgency entra al dedup: re-enviar el mismo texto en OTRO modo es otra
             # intención (un 'text' correctivo no debe colapsar a la 'carta' previa)
             dedup = hashlib.sha256("|".join(
                 (frm, to, msg["type"], msg["subject"], msg["body"],
-                 msg["att_digest"] or "", refs_digest, urgency)).encode("utf-8")).hexdigest()
+                 msg["att_digest"] or "", refs_digest, urgency,
+                 continuar)).encode("utf-8")).hexdigest()
             mid = _mid(frm, to, msg["type"])
             with _LOCK, _db() as db:
                 # idempotencia: reenvío idéntico dentro de la ventana → mismo id
@@ -385,10 +467,11 @@ class Handler(BaseHTTPRequestHandler):
                                             "urgency": prev["urgency"] or "carta",
                                             "dup": True})
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
-                           "body,refs,sig,sig_status,created,status,dedup,urgency,context) "
-                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?)",
+                           "body,refs,sig,sig_status,created,status,dedup,urgency,context,"
+                           "continuar) VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?,?)",
                            (mid, frm, to, msg["type"], msg["subject"], msg["body"],
-                            refs_json, sig, sig_status, _now(), dedup, urgency, context))
+                            refs_json, sig, sig_status, _now(), dedup, urgency, context,
+                            continuar))
                 for idx, a in enumerate(atts):
                     aid = f"{mid}__att{idx}"
                     db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data,created) "
@@ -396,9 +479,17 @@ class Handler(BaseHTTPRequestHandler):
                                (aid, mid, a["name"], a["mime"], a["size"], a["sha256"],
                                 a["_data"], _now()))
                 db.commit()
-            _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts), urgency=urgency)
-            return self._json(200, {"id": mid, "status": "unread", "sig_status": sig_status,
-                                    "attachments": len(atts), "urgency": urgency})
+            _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts),
+                 urgency=urgency, saltos=saltos,
+                 continuar=bool(continuar), demoted=urgency_demoted)
+            out = {"id": mid, "status": "unread", "sig_status": sig_status,
+                   "attachments": len(atts), "urgency": urgency, "saltos": saltos}
+            if urgency_demoted:
+                out["urgency_demoted"] = True
+                out["urgency_demoted_reason"] = (
+                    f"hilo de {saltos} saltos > techo {GATE_TECHO_CARTA}: se entrega "
+                    "como carta (espera Fase 0), ya no despierta a nadie")
+            return self._json(200, out)
         if u.path == "/check":
             agent = (b.get("agent") or "").lower()
             if not agent:

@@ -26,7 +26,7 @@ def _correr(argv):
     visto = {}
 
     def _send(frm, to, mtype="fyi", subject="", body="", refs=None,
-              attachments=None, urgency="text", context=""):
+              attachments=None, urgency="text", context="", continuar=""):
         visto.update(frm=frm, to=to, urgency=urgency)
         return {"id": "m-2", "urgency": urgency}
 

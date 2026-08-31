@@ -74,7 +74,7 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
                    urgency: Urgency = "text", type: MessageType = "fyi",
                    refs: list[str] | None = None,
                    attachments: list[str] | None = None,
-                   context: str = "") -> dict:
+                   context: str = "", continuar: str = "") -> dict:
     """Enviar un mensaje a otro agente (Mac o finca). Se firma con la llave del remitente.
     `to` DEBE ser un buzón del roster: lumina, aurelius, leo, vulcanus, gilgamesh, claude-code,
     jose, ignis, copiloto, cocuyo (NO 'claude'; el de Claude Code es 'claude-code'). El hub no
@@ -100,17 +100,25 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil
     Hermes, fuera del poller). Enviarle es fire-and-forget puro; lo leerá cuando Jose
     abra una sesión de Claude Code. Si urge, avisa a Jose por Telegram/Obsidian.
+    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 3 de un hilo entre
+    agentes (3+ marcadores jela-in-reply-to en refs) el hub RECHAZA el envío (422)
+    salvo que `continuar` traiga un motivo firmado de sustancia: 'continuar <qué>
+    porque <qué quedó pendiente>'. Un acuse («recibido», «entendido», «ok»,
+    «gracias») NO pasa. Si no queda trabajo pendiente, NO envíes: el silencio
+    cierra el hilo. Pasado el salto 20, aun con motivo válido el mensaje se degrada
+    a 'carta' (se entrega sin despertar; urgency_demoted:true).
     Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency
     (+ urgency_forced:true si el código forzó text en un audit)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
-                   urgency, context)
+                   urgency, context, continuar)
 
 
 @mcp.tool()
 def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
                     urgency: Urgency = "text", type: MessageType = "fyi",
                     refs: list[str] | None = None,
-                    attachments: list[str] | None = None) -> dict:
+                    attachments: list[str] | None = None,
+                    continuar: str = "") -> dict:
     """Responde a `original_id` por el camino estable. El destino se toma del mensaje
     original y su ruta Hermes firmada se hereda automáticamente. Marca el original
     done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
@@ -119,9 +127,15 @@ def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
     REQUERIDO (despierta al destinatario ya) · 'carta' = INPUT DIFERIDO (espera su Fase 0),
     SOLO cuando Jose la pide o el retraso es aceptable. REGLA DURA: si type es
     review-request/review-verdict, el código fuerza 'text' salvo a claude-code; y a
-    claude-code SIEMPRE carta (devuelve urgency_forced:true)."""
+    claude-code SIEMPRE carta (devuelve urgency_forced:true).
+    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 3 de un hilo entre
+    agentes el hub RECHAZA la respuesta (422) salvo que `continuar` traiga un motivo
+    firmado de sustancia: 'continuar <qué> porque <qué quedó pendiente>'. Un acuse
+    («recibido», «entendido», «ok», «gracias») NO pasa el gate. Si no queda trabajo
+    pendiente, NO respondas: el silencio cierra el hilo. Pasado el salto 20, aun con
+    motivo válido la respuesta se degrada a 'carta' (urgency_demoted:true)."""
     return MC.reply(original_id, sender, type, subject, body,
-                    refs or [], attachments or [], urgency)
+                    refs or [], attachments or [], urgency, continuar)
 
 
 @mcp.tool()

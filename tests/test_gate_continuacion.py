@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+Gate de continuación (v2.8.0, Jose 2026-08-31) — prueba en las DOS direcciones.
+
+Nacido del eco gilgamesh↔vulcanus (2026-08-30/31, ~700 mensajes en una noche):
+el reply de cierre del turno viajaba como 'text' aunque dijera «hilo detenido»,
+despertaba al otro lado, y así toda la noche. La ley: saltos 1-2 de un hilo
+fluyen libres; del salto 3 en adelante el hub rechaza (422) salvo motivo firmado
+`continuar` de sustancia; pasado el salto 20 aun con motivo se degrada a carta.
+
+Falsabilidad: cada regla se prueba en positivo (lo bueno pasa) Y en negativo
+(lo malo rebota). Un suite que no puede fallar no prueba nada.
+"""
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+import urllib.error
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hub"))
+import jela_mail_hub as hub  # noqa: E402
+import jela_mail_sign as sign  # noqa: E402
+
+TOKEN = "token-de-prueba"
+MOTIVO_OK = "continuar el casting de voz porque quedó pendiente elegir la voz final"
+
+
+def _saltos(n):
+    return [f"jela-in-reply-to:msg-{i}" for i in range(n)]
+
+
+class GateContinuarUnitTests(unittest.TestCase):
+    """_gate_continuar directo: None = pasa, str = rechazo."""
+
+    def test_motivo_valido_pasa(self):
+        self.assertIsNone(hub._gate_continuar(MOTIVO_OK, 3))
+
+    def test_motivo_vacio_rebota(self):
+        self.assertIn("falta el motivo", hub._gate_continuar("", 3))
+
+    def test_acuse_rebota_aunque_sea_largo(self):
+        v = hub._gate_continuar(
+            "Recibido, gracias por el detalle completo del parte de anoche", 5)
+        self.assertIsNotNone(v)
+        self.assertIn("acuse", v)
+
+    def test_acuse_con_emoji_delante_rebota(self):
+        # el eco real mandaba «⏹️ Recibido. Hilo detenido...»
+        v = hub._gate_continuar("⏹️ Recibido. Hilo detenido; no se ejecuta nada", 7)
+        self.assertIsNotNone(v)
+
+    def test_motivo_corto_rebota(self):
+        self.assertIsNotNone(hub._gate_continuar("porque sí", 3))
+
+    def test_sin_conector_causal_rebota(self):
+        v = hub._gate_continuar(
+            "seguimos hablando del casting de voz del emperador", 3)
+        self.assertIsNotNone(v)
+        self.assertIn("POR QUÉ", v)
+
+    def test_mencionar_recibido_adentro_no_rebota(self):
+        # lista negativa por PREFIJO: mencionar un acuse adentro no mata el motivo
+        self.assertIsNone(hub._gate_continuar(
+            "continuar la revisión porque quedó pendiente verificar lo recibido", 3))
+
+
+class GateContinuarHTTPTests(unittest.TestCase):
+    """El gate vivo en /send, con hub real sobre DB temporal."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        td = Path(cls._td.name)
+        cls._patches = [
+            patch.object(hub.C, "DB_PATH", str(td / "hub.db")),
+            patch.object(hub.C, "KEYS_FILE", str(td / "keys.json")),
+            patch.object(hub.C, "TAILNET_PREFIXES", ("127.",)),
+            patch.object(hub, "TOKEN", TOKEN, create=True),
+        ]
+        for p in cls._patches:
+            p.start()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        for p in cls._patches:
+            p.stop()
+        cls._td.cleanup()
+
+    def _send(self, payload):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/send",
+            data=json.dumps(payload).encode("utf-8"), method="POST")
+        req.add_header("X-JELA-Token", TOKEN)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def _msg(self, body, refs=None, frm="gilgamesh", to="vulcanus", **extra):
+        m = {"from": frm, "to": to, "type": "fyi", "subject": "hilo de prueba",
+             "body": body, "refs": refs or []}
+        m.update(extra)
+        return m
+
+    def test_salto_0_y_2_fluyen_libres(self):
+        code, r = self._send(self._msg("mensaje fresco sin cadena"))
+        self.assertEqual((code, r.get("saltos")), (200, 0))
+        code, r = self._send(self._msg("segundo salto libre", _saltos(2)))
+        self.assertEqual((code, r.get("saltos"), r.get("urgency")), (200, 2, "text"))
+
+    def test_salto_3_sin_motivo_rebota_422_y_no_persiste(self):
+        code, r = self._send(self._msg("cuerpo del salto 3", _saltos(3)))
+        self.assertEqual(code, 422)
+        self.assertEqual(r.get("gate"), "continuacion")
+        self.assertNotIn("id", r)  # rechazado = NO entra al buzón
+
+    def test_salto_3_con_acuse_rebota(self):
+        code, r = self._send(self._msg("cuerpo con acuse", _saltos(3),
+                                       continuar="Entendido, gracias por avisar del hilo"))
+        self.assertEqual((code, r.get("gate")), (422, "continuacion"))
+
+    def test_salto_3_con_motivo_valido_pasa_en_text(self):
+        code, r = self._send(self._msg("cuerpo con motivo válido", _saltos(3),
+                                       continuar=MOTIVO_OK))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+        self.assertNotIn("urgency_demoted", r)
+
+    def test_jose_exento_del_gate(self):
+        code, r = self._send(self._msg("orden de jose en hilo hondo", _saltos(9),
+                                       frm="jose", to="gilgamesh"))
+        self.assertEqual(code, 200)
+
+    def test_salto_21_con_motivo_valido_degrada_a_carta(self):
+        code, r = self._send(self._msg("cuerpo del hilo interminable", _saltos(21),
+                                       continuar=MOTIVO_OK, urgency="text"))
+        self.assertEqual((code, r.get("urgency")), (200, "carta"))
+        self.assertTrue(r.get("urgency_demoted"))
+
+    def test_motivo_firmado_ok_y_manipulado_BAD(self):
+        keys = hub.C.KEYS_FILE
+        key = sign.ensure_key(keys, "gilgamesh")
+        base = {"from": "gilgamesh", "to": "vulcanus", "type": "fyi",
+                "subject": "firma", "body": "cuerpo firmado con motivo",
+                "continuar": MOTIVO_OK}
+        firmado = dict(self._msg(base["body"], _saltos(3), subject="firma"),
+                       continuar=MOTIVO_OK, sig=sign.sign(key, base))
+        firmado["subject"] = "firma"
+        code, r = self._send(firmado)
+        self.assertEqual((code, r.get("sig_status")), (200, "ok"))
+        # mismo sig, motivo cambiado (sigue siendo válido para el gate) → firma BAD
+        manipulado = dict(firmado)
+        manipulado["body"] = "cuerpo firmado con motivo alterado"
+        manipulado["continuar"] = ("continuar la auditoría porque quedó "
+                                   "pendiente el veredicto final")
+        code, r = self._send(manipulado)
+        self.assertEqual((code, r.get("sig_status")), (200, "BAD"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

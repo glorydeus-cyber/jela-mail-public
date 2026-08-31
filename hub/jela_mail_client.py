@@ -61,10 +61,13 @@ def health():
 
 
 def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
-         urgency="text", context=""):
+         urgency="text", context="", continuar=""):
     """attachments: lista de RUTAS a archivos del disco (se leen y firman con el mensaje).
     urgency: 'text' (despierta al agente) o 'carta' (espera a Fase 0).
-    context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita."""
+    context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita.
+    continuar: motivo FIRMADO del gate de continuación (Jose 2026-08-31) — obligatorio
+    cuando el hilo lleva >2 saltos entre agentes. Debe decir qué queda pendiente y por
+    qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422)."""
     urgency = (urgency or "text").strip().lower()
     # REGLA DURA (Jose, 2026-08-21): TEXTO = default de la casa — despierta y hace fluir la
     # vida. La única excepción estructural es claude-code: no tiene poller ni round-trip,
@@ -85,6 +88,9 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     msg = {"from": frm.lower(), "to": to.lower(), "type": mtype,
            "subject": subject or "", "body": body or "",
            "urgency": urgency, "context": context.strip()}
+    continuar = (continuar or "").strip()
+    if continuar:
+        msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
     atts = _build_attachments(attachments)
     # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
     msg["att_digest"] = S.attach_digest(atts)
@@ -178,13 +184,17 @@ def peek(mid):
 
 
 def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
-          attachments=None, urgency="text"):
+          attachments=None, urgency="text", continuar=""):
     """Responde a un mensaje y hereda mecánicamente su ruta/correlación.
 
     El destino se toma del remitente original, nunca del modelo. El original se
     marca done SOLO después de que /send confirma éxito (fail-safe ante red caída).
     urgency: 'text' (despierta) o 'carta' (espera Fase 0) — la regla dura de los
-    audits se aplica dentro de send()."""
+    audits se aplica dentro de send().
+    continuar: motivo del gate de continuación — a partir del salto 3 de un hilo
+    entre agentes el hub rechaza la respuesta (422) salvo que este motivo firmado
+    diga qué queda pendiente y por qué. Un acuse no pasa. Si no queda trabajo,
+    NO respondas: el silencio cierra el hilo."""
     original = peek(original_id)
     if original.get("error"):
         return original
@@ -196,7 +206,7 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     # dedup estable sin perder orden
     inherited = list(dict.fromkeys(str(x) for x in inherited if str(x)))
     result: dict = send(sender, original.get("from_agent", ""), mtype, subject, body,
-                        inherited, attachments, urgency)
+                        inherited, attachments, urgency, continuar=continuar)
     if not result.get("error"):
         ack = read(original_id)
         result["original_acked"] = ack.get("status") == "done"
@@ -217,6 +227,7 @@ def main():
     s.add_argument("--type", default="fyi")
     s.add_argument("--urgency", default="text", help="MODO: text=INPUT REQUERIDO (default de la casa, despierta y espera respuesta) | carta=INPUT DIFERIDO (espera Fase 0). claude-code SIEMPRE es carta (sin poller). Si el humano no especificó modo, TEXTO por defecto.")
     s.add_argument("--context", default="", help="rutas, vaults, sesiones o referencias JELA-Brain")
+    s.add_argument("--continuar", default="", help="motivo del gate de continuación: obligatorio a partir del salto 3 de un hilo entre agentes — 'continuar <qué> porque <qué quedó pendiente>'; un acuse se rechaza")
     s.add_argument("--subject", default="")
     s.add_argument("--body", default="")
     s.add_argument("--ref", action="append")
@@ -235,12 +246,13 @@ def main():
     rp.add_argument("--body-file")
     rp.add_argument("--ref", action="append")
     rp.add_argument("--attach", action="append")
+    rp.add_argument("--continuar", default="", help="motivo del gate de continuación: obligatorio a partir del salto 3 de un hilo entre agentes — 'continuar <qué> porque <qué quedó pendiente>'; un acuse se rechaza")
     at = sub.add_parser("attachment"); at.add_argument("--id", required=True)
     dl = sub.add_parser("download"); dl.add_argument("--id", required=True)
     dl.add_argument("--out", required=True, help="ruta de salida (archivo o directorio)")
     a = p.parse_args()
     if a.cmd == "health": _pp(health())
-    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context))
+    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context, a.continuar))
     elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))
@@ -249,7 +261,7 @@ def main():
         if a.body_file:
             with open(a.body_file, encoding="utf-8") as f:
                 body = f.read()
-        _pp(reply(a.id, a.frm, a.type, a.subject, body, a.ref, a.attach, a.urgency))
+        _pp(reply(a.id, a.frm, a.type, a.subject, body, a.ref, a.attach, a.urgency, a.continuar))
     elif a.cmd == "attachment": _pp(attachment(a.id))
     elif a.cmd == "download": _pp(download(a.id, a.out))
 

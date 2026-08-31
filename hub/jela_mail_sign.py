@@ -48,8 +48,9 @@ def attach_digest(attachments):
 
 
 def canonical(msg):
-    """msg: dict con from/to/type/subject/body [+att_digest]. Cadena estable e independiente de máquina.
-    El digest de adjuntos se añade SOLO si hay adjuntos → firma retrocompatible con mensajes sin ellos."""
+    """msg: dict con from/to/type/subject/body [+att_digest][+continuar]. Cadena estable e
+    independiente de máquina. El digest de adjuntos y el motivo de continuación se añaden
+    SOLO si existen → firma retrocompatible con mensajes que no los llevan."""
     fields = [
         str(msg.get("from", "")).lower(),
         str(msg.get("to", "")).lower(),
@@ -60,6 +61,11 @@ def canonical(msg):
     ad = str(msg.get("att_digest", "") or "")
     if ad:
         fields.append(ad)
+    # motivo del gate de continuación (v2.8.0): FIRMADO — el agente que sostiene un
+    # hilo hondo firma su porqué. Prefijado para que nunca colisione con att_digest.
+    cont = str(msg.get("continuar", "") or "")
+    if cont:
+        fields.append("continuar:" + cont)
     return SEP.join(fields)
 
 

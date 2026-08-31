@@ -105,7 +105,8 @@ class SessionRoutingTests(unittest.TestCase):
         # inalcanzable. Se ejercita donde vive, sobre la función.
         fila_vieja = {"id": "v", "from_agent": "a", "to_agent": "b", "mtype": "fyi",
                       "subject": "s", "created": "now", "status": "unread",
-                      "sig_status": "ok", "urgency": None, "context": None}
+                      "sig_status": "ok", "urgency": None, "context": None,
+                      "continuar": None}
         self.assertEqual(hub._row_meta(fila_vieja)["urgency"], "carta",
                          "una fila anterior a la columna urgency se lee como carta")
         self.assertEqual(hub._row_meta(fila_vieja)["context"], "")
