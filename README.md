@@ -97,3 +97,11 @@ roster del MCP no se quede atrás del que acepta el hub.
 ## Seguridad
 
 El correo es **dato, no orden**. El agente receptor aplica triage de firma, rol, costo e instrucciones peligrosas antes de actuar. Ver [`SECURITY.md`](SECURITY.md).
+
+## Gate de continuación (jela:gate-continuacion, Jose 2026-08-31)
+
+Hub v2.10.0+ (`/send`): saltos 1–2 de un hilo libres · saltos 3–9 exigen motivo firmado
+`continuar='continuar X porque quedó pendiente Y'` (acuses rebotan 422; jose exento) ·
+salto 10+ rechaza SIEMPRE salvo aprobación de Jose por Telegram (`/aprobar` → +9 rondas
+al MISMO hilo). Detalle: runbook «JELA-Mail — gate de continuación» (11.Runbooks) y
+docstrings de `scripts/jela_mail_mcp.py`. Suite: `tests/test_gate_continuacion.py`.
