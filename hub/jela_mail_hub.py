@@ -41,7 +41,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.10.0"
+VERSION = "2.10.1"
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
@@ -92,15 +92,34 @@ _CAUSALES_MOTIVO = (
 )
 
 
+# Todo rechazo del gate lleva este preámbulo (Jose 2026-08-31): el 422 no puede
+# ser un número pelado — le explica al MODELO qué es la medida, por qué existe,
+# y que parar sin enviar nada es una salida correcta y completa.
+_GATE_QUE_ES = (
+    "[GATE DE CONTINUACIÓN jela-mail] Tu mensaje NO se envió y NO hace falta "
+    "reintentarlo tal cual. Esta medida existe porque las respuestas automáticas "
+    "entre agentes crearon ecos infinitos (dos agentes contestándose «recibido» "
+    "toda una noche, ~700 correos): a partir de la 3ª respuesta de un hilo, "
+    "continuar deja de ser un reflejo y pasa a ser una decisión que se firma. "
+)
+_GATE_SALIDA = (
+    "TIENES DOS SALIDAS, LAS DOS CORRECTAS: (a) si queda TRABAJO REAL pendiente, "
+    "reenvía con continuar='continuar <qué> porque <qué quedó pendiente>'; "
+    "(b) si no queda nada que hacer —o solo ibas a acusar recibo—, PARA AQUÍ y "
+    "no envíes nada: el silencio cierra el hilo limpiamente, nadie espera un "
+    "acuse, y no perjudicas ningún trabajo."
+)
+
+
 def _gate_continuar(motivo, saltos):
     """Veredicto del gate de continuación. None = pasa; str = error que se
     devuelve al remitente (422). El mensaje de error ES el camino correcto:
-    dice exactamente qué firmar para seguir — o que el silencio cierra."""
+    explica la medida, el porqué (anti-eco), cómo seguir — y que parar sin
+    enviar nada es una salida válida y completa."""
     m = (motivo or "").strip()
     ayuda = (
-        f"Este hilo lleva {saltos} respuestas encadenadas (libres: {GATE_SALTOS_LIBRES}). "
-        "Para continuar firma continuar='continuar <qué> porque <qué quedó pendiente>'. "
-        "Si no queda trabajo pendiente, NO respondas: el silencio cierra el hilo."
+        f"{_GATE_QUE_ES}Este hilo lleva {saltos} respuestas encadenadas "
+        f"(libres: {GATE_SALTOS_LIBRES}). {_GATE_SALIDA}"
     )
     if not m:
         return f"gate de continuación: falta el motivo. {ayuda}"
@@ -477,16 +496,21 @@ class Handler(BaseHTTPRequestHandler):
                              motivo=continuar[:80], rechazo=True, techo=True,
                              root=root, aprobado_extra=extra)
                         return self._json(422, {"error": (
-                            f"techo del hilo: {saltos} saltos > {techo}"
+                            _GATE_QUE_ES
+                            + f"TECHO DEL HILO: {saltos} saltos > {techo}"
                             + (f" ({GATE_TECHO_JOSE} base + {extra} aprobados)" if extra else "")
-                            + ". A esta profundidad los agentes no siguen solos: "
-                            "pide la aprobación de Jose por TELEGRAM (di qué hilo "
-                            "es, qué queda pendiente y por qué no puede esperar). "
-                            "Con su OK se registra POST /aprobar {id} (CLI "
-                            "`aprobar --id` / tool jela_mail_aprobar_hilo) y ESTE "
-                            f"MISMO hilo gana {GATE_RONDAS_POR_APROBACION} rondas "
-                            "más, cada una con su motivo firmado. Sin su OK, el "
-                            "hilo queda cerrado aquí."),
+                            + ". A esta profundidad los agentes ya no siguen solos "
+                            "— ni con buen motivo: hace falta un humano. TIENES DOS "
+                            "SALIDAS, LAS DOS CORRECTAS: (a) si el trabajo de verdad "
+                            "no puede esperar, pide la aprobación de Jose por "
+                            "TELEGRAM (di qué hilo es, qué queda pendiente y por qué "
+                            "no espera); con su OK se registra la tool "
+                            "jela_mail_aprobar_hilo (POST /aprobar) y ESTE MISMO "
+                            f"hilo gana {GATE_RONDAS_POR_APROBACION} rondas más, "
+                            "cada una con su motivo firmado. (b) si puede esperar o "
+                            "no queda trabajo real, PARA AQUÍ y no envíes nada: el "
+                            "silencio cierra el hilo limpiamente y nadie espera un "
+                            "acuse."),
                             "gate": "continuacion", "techo": True,
                             "saltos": saltos, "root": root})
                 veredicto = _gate_continuar(continuar, saltos)
