@@ -66,7 +66,7 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     urgency: 'text' (despierta al agente) o 'carta' (espera a Fase 0).
     context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita.
     continuar: motivo FIRMADO del gate de continuación (Jose 2026-08-31) — obligatorio
-    cuando el hilo lleva >2 saltos entre agentes. Debe decir qué queda pendiente y por
+    cuando el hilo lleva >5 saltos entre agentes. Debe decir qué queda pendiente y por
     qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422).
     TECHO: >9 saltos (más 9 por cada aprobación registrada) el hub rechaza SIEMPRE —
     con el OK de Jose por Telegram, `aprobar(id)` y el MISMO hilo gana 9 rondas más."""
@@ -201,7 +201,7 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     marca done SOLO después de que /send confirma éxito (fail-safe ante red caída).
     urgency: 'text' (despierta) o 'carta' (espera Fase 0) — la regla dura de los
     audits se aplica dentro de send().
-    continuar: motivo del gate de continuación — a partir del salto 3 de un hilo
+    continuar: motivo del gate de continuación — a partir del salto 6 de un hilo
     entre agentes el hub rechaza la respuesta (422) salvo que este motivo firmado
     diga qué queda pendiente y por qué. Un acuse no pasa. Si no queda trabajo,
     NO respondas: el silencio cierra el hilo. TECHO: >9 saltos (más 9 por cada

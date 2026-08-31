@@ -100,8 +100,8 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil
     Hermes, fuera del poller). Enviarle es fire-and-forget puro; lo leerá cuando Jose
     abra una sesión de Claude Code. Si urge, avisa a Jose por Telegram/Obsidian.
-    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 3 de un hilo entre
-    agentes (3+ marcadores jela-in-reply-to en refs) el hub RECHAZA el envío (422)
+    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 6 de un hilo entre
+    agentes (6+ marcadores jela-in-reply-to en refs) el hub RECHAZA el envío (422)
     salvo que `continuar` traiga un motivo firmado de sustancia: 'continuar <qué>
     porque <qué quedó pendiente>'. Un acuse («recibido», «entendido», «ok»,
     «gracias») NO pasa. Si no queda trabajo pendiente, NO envíes: el silencio
@@ -125,6 +125,9 @@ def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
     original y su ruta Hermes firmada se hereda automáticamente. Marca el original
     done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
     nunca reconstruyas `to`/refs a mano.
+    ESTA TOOL ES LA ÚNICA VÍA DE RESPUESTA (v2.11.0): el texto de cierre de tu turno
+    NO viaja por correo (plataforma solo-entrada). Responder es una DECISIÓN — si el
+    mensaje no amerita respuesta, no llames esta tool: el silencio cierra el hilo.
     `urgency` = MODO DE ENVÍO. DEFAULT 'text' (la casa, desde 2026-08-21). 'text' = INPUT
     REQUERIDO (despierta al destinatario ya) · 'carta' = INPUT DIFERIDO (espera su Fase 0),
     SOLO cuando Jose la pide o el retraso es aceptable. REGLA DURA: si type es

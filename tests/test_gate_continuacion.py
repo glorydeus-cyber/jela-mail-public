@@ -5,8 +5,10 @@ Gate de continuación (v2.8.0, Jose 2026-08-31) — prueba en las DOS direccione
 Nacido del eco gilgamesh↔vulcanus (2026-08-30/31, ~700 mensajes en una noche):
 el reply de cierre del turno viajaba como 'text' aunque dijera «hilo detenido»,
 despertaba al otro lado, y así toda la noche. La ley: saltos 1-2 de un hilo
-fluyen libres; saltos 3-9 exigen motivo firmado `continuar` de sustancia (422 si
-falta o es acuse); del salto 10 en adelante el hub rechaza SIEMPRE — techo de
+fluyen libres (5 desde v2.11.0: el reply automático del adaptador se apagó y
+responder es deliberado); saltos 6-9 exigen motivo firmado `continuar` de
+sustancia (422 si falta o es acuse); del salto 10 en adelante el hub rechaza
+SIEMPRE — techo de
 Jose. Con su OK (dado por Telegram) /aprobar sube el techo DE ESE HILO en 9
 rondas: el MISMO hilo sigue, cada ronda con su motivo firmado.
 
@@ -116,25 +118,25 @@ class GateContinuarHTTPTests(unittest.TestCase):
         m.update(extra)
         return m
 
-    def test_salto_0_y_2_fluyen_libres(self):
+    def test_salto_0_y_5_fluyen_libres(self):
         code, r = self._send(self._msg("mensaje fresco sin cadena"))
         self.assertEqual((code, r.get("saltos")), (200, 0))
-        code, r = self._send(self._msg("segundo salto libre", _saltos(2)))
-        self.assertEqual((code, r.get("saltos"), r.get("urgency")), (200, 2, "text"))
+        code, r = self._send(self._msg("quinto salto libre", _saltos(5)))
+        self.assertEqual((code, r.get("saltos"), r.get("urgency")), (200, 5, "text"))
 
-    def test_salto_3_sin_motivo_rebota_422_y_no_persiste(self):
-        code, r = self._send(self._msg("cuerpo del salto 3", _saltos(3)))
+    def test_salto_6_sin_motivo_rebota_422_y_no_persiste(self):
+        code, r = self._send(self._msg("cuerpo del salto 6", _saltos(6)))
         self.assertEqual(code, 422)
         self.assertEqual(r.get("gate"), "continuacion")
         self.assertNotIn("id", r)  # rechazado = NO entra al buzón
 
-    def test_salto_3_con_acuse_rebota(self):
-        code, r = self._send(self._msg("cuerpo con acuse", _saltos(3),
+    def test_salto_6_con_acuse_rebota(self):
+        code, r = self._send(self._msg("cuerpo con acuse", _saltos(6),
                                        continuar="Entendido, gracias por avisar del hilo"))
         self.assertEqual((code, r.get("gate")), (422, "continuacion"))
 
-    def test_salto_3_con_motivo_valido_pasa_en_text(self):
-        code, r = self._send(self._msg("cuerpo con motivo válido", _saltos(3),
+    def test_salto_6_con_motivo_valido_pasa_en_text(self):
+        code, r = self._send(self._msg("cuerpo con motivo válido", _saltos(6),
                                        continuar=MOTIVO_OK))
         self.assertEqual((code, r.get("urgency")), (200, "text"))
         self.assertNotIn("urgency_demoted", r)
@@ -213,7 +215,7 @@ class GateContinuarHTTPTests(unittest.TestCase):
         base = {"from": "gilgamesh", "to": "vulcanus", "type": "fyi",
                 "subject": "firma", "body": "cuerpo firmado con motivo",
                 "continuar": MOTIVO_OK}
-        firmado = dict(self._msg(base["body"], _saltos(3), subject="firma"),
+        firmado = dict(self._msg(base["body"], _saltos(6), subject="firma"),
                        continuar=MOTIVO_OK, sig=sign.sign(key, base))
         firmado["subject"] = "firma"
         code, r = self._send(firmado)

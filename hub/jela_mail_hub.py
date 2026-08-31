@@ -18,7 +18,7 @@ Rutas:
                                        attachments=[{name,mime,data(b64)[,sha256]}]
                                        urgency: 'text'|'carta' — default 'text' si falta
                                        continuar: motivo FIRMADO para hilos hondos —
-                                       gate de continuación: >2 saltos entre agentes
+                                       gate de continuación: >5 saltos entre agentes
                                        exige motivo de sustancia (422 si falta o es
                                        acuse); >techo (9 + 9 por aprobación de Jose)
                                        = 422 SIEMPRE (pedir OK a Jose por Telegram)
@@ -41,14 +41,16 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.10.1"
+VERSION = "2.11.0"
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
 # toda la noche (caso vivo: gilgamesh↔vulcanus 2026-08-30/31, ~700 mensajes,
 # el reply de cierre del turno viajaba aunque dijera «hilo detenido»). La cura
-# no es doctrina sino código: los 2 primeros saltos de un hilo fluyen libres
-# (push normal); del salto 3 en adelante el hub RECHAZA la respuesta salvo que
+# no es doctrina sino código: los primeros GATE_SALTOS_LIBRES saltos de un hilo
+# fluyen libres (5 desde v2.11.0: el reply automático del adaptador se apagó y
+# responder es un acto deliberado por tool — el modelo ANALIZA si responder);
+# pasado ese margen el hub RECHAZA la respuesta salvo que
 # venga con `continuar` — un motivo FIRMADO de sustancia («continuar X porque
 # quedó pendiente Y»). Un acuse no sostiene un hilo. Jose queda exento: un
 # humano no hace eco. Y pasado GATE_TECHO_JOSE saltos el hub BLOQUEA el hilo
@@ -60,7 +62,7 @@ VERSION = "2.10.1"
 # aprobación por hilo y el techo sube GATE_RONDAS_POR_APROBACION saltos —
 # cada ronda de la extensión sigue exigiendo su motivo firmado. Registrar
 # una aprobación sin el OK real de Jose es falsificación y queda en el log.
-GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "2"))
+GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "5"))
 GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
 GATE_RONDAS_POR_APROBACION = int(os.environ.get("JELA_MAIL_GATE_RONDAS_POR_APROBACION", "9"))
 
@@ -99,7 +101,7 @@ _GATE_QUE_ES = (
     "[GATE DE CONTINUACIÓN jela-mail] Tu mensaje NO se envió y NO hace falta "
     "reintentarlo tal cual. Esta medida existe porque las respuestas automáticas "
     "entre agentes crearon ecos infinitos (dos agentes contestándose «recibido» "
-    "toda una noche, ~700 correos): a partir de la 3ª respuesta de un hilo, "
+    "toda una noche, ~700 correos): pasadas las respuestas libres de un hilo, "
     "continuar deja de ser un reflejo y pasa a ser una decisión que se firma. "
 )
 _GATE_SALIDA = (
