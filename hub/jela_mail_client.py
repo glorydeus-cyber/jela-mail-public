@@ -68,8 +68,8 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     continuar: motivo FIRMADO del gate de continuación (Jose 2026-08-31) — obligatorio
     cuando el hilo lleva >2 saltos entre agentes. Debe decir qué queda pendiente y por
     qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422).
-    TECHO: >9 saltos el hub rechaza SIEMPRE — aprobación de Jose por Telegram y, con
-    su OK, hilo NUEVO (send fresco) citando el id del viejo."""
+    TECHO: >9 saltos (más 9 por cada aprobación registrada) el hub rechaza SIEMPRE —
+    con el OK de Jose por Telegram, `aprobar(id)` y el MISMO hilo gana 9 rondas más."""
     urgency = (urgency or "text").strip().lower()
     # REGLA DURA (Jose, 2026-08-21): TEXTO = default de la casa — despierta y hace fluir la
     # vida. La única excepción estructural es claude-code: no tiene poller ni round-trip,
@@ -180,6 +180,14 @@ def read(mid):
     return _req("POST", "/read", {"id": mid})
 
 
+def aprobar(mid, nota):
+    """Registra la aprobación de JOSE para que el hilo de `mid` siga pasado el
+    techo: +9 rondas en el MISMO hilo (cada una con su motivo firmado).
+    SOLO tras el OK explícito de Jose por Telegram — quien llama solo lo
+    transcribe; `nota` (≥15 chars) dice cuándo/dónde dio el OK y para qué."""
+    return _req("POST", "/aprobar", {"id": mid, "aprobado_por": "jose", "nota": nota})
+
+
 def peek(mid):
     """Lee un mensaje completo sin cambiar status."""
     return _req("GET", f"/message?id={mid}")
@@ -196,8 +204,9 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     continuar: motivo del gate de continuación — a partir del salto 3 de un hilo
     entre agentes el hub rechaza la respuesta (422) salvo que este motivo firmado
     diga qué queda pendiente y por qué. Un acuse no pasa. Si no queda trabajo,
-    NO respondas: el silencio cierra el hilo. TECHO: >9 saltos el hub rechaza
-    SIEMPRE — pide aprobación a Jose por Telegram y abre hilo nuevo con su OK."""
+    NO respondas: el silencio cierra el hilo. TECHO: >9 saltos (más 9 por cada
+    aprobación) el hub rechaza SIEMPRE — con el OK de Jose por Telegram, `aprobar(id)`
+    y el MISMO hilo gana 9 rondas más, cada una con su motivo."""
     original = peek(original_id)
     if original.get("error"):
         return original
@@ -239,6 +248,9 @@ def main():
     i.add_argument("--full", action="store_true", help="incluye body+refs sin consumir")
     c = sub.add_parser("check"); c.add_argument("--agent", required=True)
     r = sub.add_parser("read");  r.add_argument("--id", required=True)
+    ap = sub.add_parser("aprobar", help="registra el OK de Jose (dado por Telegram): el hilo del mensaje gana 9 rondas más")
+    ap.add_argument("--id", required=True, help="un mensaje del hilo")
+    ap.add_argument("--nota", required=True, help="cuándo/dónde dio Jose el OK y para qué pendiente (≥15 chars)")
     rp = sub.add_parser("reply")
     rp.add_argument("--id", required=True, help="id del mensaje original")
     rp.add_argument("--from", dest="frm", required=True)
@@ -259,6 +271,7 @@ def main():
     elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))
+    elif a.cmd == "aprobar": _pp(aprobar(a.id, a.nota))
     elif a.cmd == "reply":
         body = a.body
         if a.body_file:

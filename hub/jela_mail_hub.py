@@ -20,8 +20,10 @@ Rutas:
                                        continuar: motivo FIRMADO para hilos hondos —
                                        gate de continuación: >2 saltos entre agentes
                                        exige motivo de sustancia (422 si falta o es
-                                       acuse); >9 saltos = 422 SIEMPRE (techo de Jose:
-                                       aprobación por Telegram + hilo nuevo)
+                                       acuse); >techo (9 + 9 por aprobación de Jose)
+                                       = 422 SIEMPRE (pedir OK a Jose por Telegram)
+  POST /aprobar {id,aprobado_por:'jose',nota} → registra el OK de Jose: el hilo de ese
+                                       mensaje gana 9 rondas más (cada una con motivo)
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
@@ -39,7 +41,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.9.0"
+VERSION = "2.10.0"
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
@@ -53,10 +55,24 @@ VERSION = "2.9.0"
 # aunque el motivo sea válido (Jose 2026-08-31: «a 9+ no deben hablar tanto —
 # si necesitan más yo tengo que aprobarlo, que me envíen un Telegram»): un
 # modelo que aprenda a fabricar motivos tampoco sostiene el bucle, y un hilo
-# de 10 saltos es señal de que la tarea necesita a Jose, no otro reply. Con su
-# OK el trabajo sigue en un hilo NUEVO (send fresco citando el id del viejo).
+# de 10 saltos es señal de que la tarea necesita a Jose, no otro reply.
+# Con su OK (por Telegram) el hilo MISMO sigue: /aprobar registra la
+# aprobación por hilo y el techo sube GATE_RONDAS_POR_APROBACION saltos —
+# cada ronda de la extensión sigue exigiendo su motivo firmado. Registrar
+# una aprobación sin el OK real de Jose es falsificación y queda en el log.
 GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "2"))
 GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
+GATE_RONDAS_POR_APROBACION = int(os.environ.get("JELA_MAIL_GATE_RONDAS_POR_APROBACION", "9"))
+
+
+def _hilo_root(refs, propio_id=None):
+    """Identidad estable del hilo: el PRIMER marcador jela-in-reply-to de refs
+    apunta al mensaje original (reply() hereda en orden y appenda al final).
+    Un mensaje sin marcadores ES la raíz de su hilo (propio_id)."""
+    for x in refs or []:
+        if isinstance(x, str) and x.startswith("jela-in-reply-to:"):
+            return x[len("jela-in-reply-to:"):]
+    return propio_id or ""
 
 # LISTA NEGATIVA (sin contraejemplo, un «SIEMPRE» repetido gana): el motivo se
 # rechaza SOLO si EMPIEZA por un acuse — mismo contrato que _ACUSES_DEL_GATEWAY
@@ -158,6 +174,15 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN context TEXT NOT NULL DEFAULT ''")
     if "continuar" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN continuar TEXT NOT NULL DEFAULT ''")
+    # ── aprobaciones de Jose por hilo (gate de continuación, v2.10.0) ──
+    conn.execute("""CREATE TABLE IF NOT EXISTS gate_aprobaciones(
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        root     TEXT NOT NULL,
+        saltos_extra INTEGER NOT NULL,
+        nota     TEXT,
+        created  TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_aprob_root ON gate_aprobaciones(root)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -437,18 +462,33 @@ class Handler(BaseHTTPRequestHandler):
                 msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
             if saltos > GATE_SALTOS_LIBRES and frm != "jose":
                 # techo de Jose PRIMERO: pasado el techo ni el mejor motivo
-                # sostiene el hilo — hace falta la aprobación del humano.
+                # sostiene el hilo — hace falta la aprobación del humano. Cada
+                # aprobación registrada (/aprobar, tras su OK por Telegram)
+                # sube el techo DE ESTE HILO en GATE_RONDAS_POR_APROBACION.
+                root = _hilo_root(refs)
                 if saltos > GATE_TECHO_JOSE:
-                    _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
-                         motivo=continuar[:80], rechazo=True, techo=True)
-                    return self._json(422, {"error": (
-                        f"techo del hilo: {saltos} saltos > {GATE_TECHO_JOSE}. "
-                        "A esta profundidad los agentes no siguen solos: pide la "
-                        "aprobación de Jose por TELEGRAM (di qué hilo es, qué queda "
-                        "pendiente y por qué no puede esperar). Con su OK, abre un "
-                        "hilo NUEVO (send fresco) citando el id de este mensaje. "
-                        "Sin su OK, el hilo queda cerrado aquí."),
-                        "gate": "continuacion", "techo": True, "saltos": saltos})
+                    with _LOCK, _db() as db:
+                        extra = db.execute(
+                            "SELECT COALESCE(SUM(saltos_extra),0) e FROM "
+                            "gate_aprobaciones WHERE root=?", (root,)).fetchone()["e"]
+                    techo = GATE_TECHO_JOSE + extra
+                    if saltos > techo:
+                        _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
+                             motivo=continuar[:80], rechazo=True, techo=True,
+                             root=root, aprobado_extra=extra)
+                        return self._json(422, {"error": (
+                            f"techo del hilo: {saltos} saltos > {techo}"
+                            + (f" ({GATE_TECHO_JOSE} base + {extra} aprobados)" if extra else "")
+                            + ". A esta profundidad los agentes no siguen solos: "
+                            "pide la aprobación de Jose por TELEGRAM (di qué hilo "
+                            "es, qué queda pendiente y por qué no puede esperar). "
+                            "Con su OK se registra POST /aprobar {id} (CLI "
+                            "`aprobar --id` / tool jela_mail_aprobar_hilo) y ESTE "
+                            f"MISMO hilo gana {GATE_RONDAS_POR_APROBACION} rondas "
+                            "más, cada una con su motivo firmado. Sin su OK, el "
+                            "hilo queda cerrado aquí."),
+                            "gate": "continuacion", "techo": True,
+                            "saltos": saltos, "root": root})
                 veredicto = _gate_continuar(continuar, saltos)
                 if veredicto:
                     _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
@@ -537,6 +577,40 @@ class Handler(BaseHTTPRequestHandler):
             full = _row_full(r, atts); full["status"] = "done"
             _log("read", id=mid)
             return self._json(200, full)
+        if u.path == "/aprobar":
+            # Aprobación de Jose para que un hilo pasado el techo siga en el
+            # MISMO hilo (Jose 2026-08-31). SOLO tras su OK explícito por
+            # Telegram: registrar sin ese OK es falsificación y queda aquí.
+            mid = (b.get("id") or "").strip()
+            nota = (b.get("nota") or "").strip()
+            if not mid:
+                return self._json(400, {"error": "falta id (un mensaje del hilo)"})
+            if (b.get("aprobado_por") or "").strip().lower() != "jose":
+                return self._json(422, {"error":
+                    "aprobado_por debe ser 'jose' — la aprobación es SUYA, dada "
+                    "por Telegram; quien la registra solo la transcribe. Sin su "
+                    "OK explícito, no registres."})
+            if len(nota) < 15:
+                return self._json(422, {"error":
+                    "nota obligatoria (≥15 chars): cuándo y dónde dio Jose el OK "
+                    "y para qué pendiente — es el rastro auditable."})
+            with _LOCK, _db() as db:
+                r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if not r:
+                    return self._json(404, {"error": f"sin mensaje id={mid}"})
+                root = _hilo_root(json.loads(r["refs"] or "[]"), propio_id=mid)
+                db.execute("INSERT INTO gate_aprobaciones(root,saltos_extra,nota,created) "
+                           "VALUES(?,?,?,?)",
+                           (root, GATE_RONDAS_POR_APROBACION, nota, _now()))
+                extra = db.execute(
+                    "SELECT COALESCE(SUM(saltos_extra),0) e FROM gate_aprobaciones "
+                    "WHERE root=?", (root,)).fetchone()["e"]
+                db.commit()
+            _log("gate_aprobacion", root=root, via=mid, nota=nota[:120],
+                 techo_hilo=GATE_TECHO_JOSE + extra)
+            return self._json(200, {"root": root,
+                                    "saltos_extra": GATE_RONDAS_POR_APROBACION,
+                                    "techo_hilo": GATE_TECHO_JOSE + extra})
         if u.path == "/ack":
             # Cierre de lazo en lote: un agente que TERMINÓ marca 'done' sus
             # mensajes 'read' (o 'unread' re-entregados) para que no se re-entreguen.

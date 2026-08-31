@@ -105,9 +105,10 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     salvo que `continuar` traiga un motivo firmado de sustancia: 'continuar <qué>
     porque <qué quedó pendiente>'. Un acuse («recibido», «entendido», «ok»,
     «gracias») NO pasa. Si no queda trabajo pendiente, NO envíes: el silencio
-    cierra el hilo. TECHO DE JOSE: pasado el salto 9 el hub rechaza SIEMPRE (422,
-    techo:true), aun con motivo válido — pide la aprobación de Jose por TELEGRAM y,
-    con su OK, abre un hilo NUEVO (send fresco) citando el id del viejo.
+    cierra el hilo. TECHO DE JOSE: pasado el salto 9 (más 9 por cada aprobación
+    registrada) el hub rechaza SIEMPRE (422, techo:true), aun con motivo válido —
+    pide la aprobación de Jose por TELEGRAM y, con su OK, regístrala con
+    jela_mail_aprobar_hilo: el MISMO hilo gana 9 rondas más, cada una con motivo.
     Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency
     (+ urgency_forced:true si el código forzó text en un audit)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
@@ -134,10 +135,22 @@ def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
     firmado de sustancia: 'continuar <qué> porque <qué quedó pendiente>'. Un acuse
     («recibido», «entendido», «ok», «gracias») NO pasa el gate. Si no queda trabajo
     pendiente, NO respondas: el silencio cierra el hilo. TECHO DE JOSE: pasado el
-    salto 9 el hub rechaza SIEMPRE (422, techo:true), aun con motivo válido — pide
-    la aprobación de Jose por TELEGRAM y abre un hilo NUEVO con su OK."""
+    salto 9 (más 9 por aprobación) el hub rechaza SIEMPRE (422, techo:true), aun con
+    motivo válido — pide el OK de Jose por TELEGRAM y regístralo con
+    jela_mail_aprobar_hilo: el MISMO hilo gana 9 rondas más."""
     return MC.reply(original_id, sender, type, subject, body,
                     refs or [], attachments or [], urgency, continuar)
+
+
+@mcp.tool()
+def jela_mail_aprobar_hilo(message_id: str, nota: str) -> dict:
+    """Registra la aprobación de JOSE para que un hilo pasado el techo del gate de
+    continuación siga en el MISMO hilo: +9 rondas (cada una exige su motivo firmado
+    `continuar`). ÚSALO SOLO tras el OK EXPLÍCITO de Jose, dado por Telegram — tú
+    solo lo transcribes; registrarlo sin su OK es falsificación y queda en el log
+    del hub. `nota` (≥15 chars, obligatoria): cuándo/dónde dio Jose el OK y qué
+    pendiente justifica seguir. Devuelve root del hilo y su techo vigente."""
+    return MC.aprobar(message_id, nota)
 
 
 @mcp.tool()

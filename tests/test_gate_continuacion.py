@@ -7,7 +7,8 @@ el reply de cierre del turno viajaba como 'text' aunque dijera «hilo detenido»
 despertaba al otro lado, y así toda la noche. La ley: saltos 1-2 de un hilo
 fluyen libres; saltos 3-9 exigen motivo firmado `continuar` de sustancia (422 si
 falta o es acuse); del salto 10 en adelante el hub rechaza SIEMPRE — techo de
-Jose: aprobación por Telegram y, con su OK, hilo NUEVO (send fresco).
+Jose. Con su OK (dado por Telegram) /aprobar sube el techo DE ESE HILO en 9
+rondas: el MISMO hilo sigue, cada ronda con su motivo firmado.
 
 Falsabilidad: cada regla se prueba en positivo (lo bueno pasa) Y en negativo
 (lo malo rebota). Un suite que no puede fallar no prueba nada.
@@ -150,13 +151,61 @@ class GateContinuarHTTPTests(unittest.TestCase):
         self.assertEqual((code, r.get("urgency")), (200, "text"))
 
     def test_salto_10_rebota_aun_con_motivo_valido(self):
-        # techo de Jose: ni el mejor motivo sostiene el salto 10 — Telegram + hilo nuevo
+        # techo de Jose: ni el mejor motivo sostiene el salto 10 sin su OK
         code, r = self._send(self._msg("cuerpo del hilo interminable", _saltos(10),
                                        continuar=MOTIVO_OK, urgency="text"))
         self.assertEqual((code, r.get("gate")), (422, "continuacion"))
         self.assertTrue(r.get("techo"))
         self.assertIn("TELEGRAM", r.get("error", ""))
         self.assertNotIn("id", r)  # rechazado = NO entra al buzón
+
+    def _aprobar(self, payload):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/aprobar",
+            data=json.dumps(payload).encode("utf-8"), method="POST")
+        req.add_header("X-JELA-Token", TOKEN)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def test_aprobacion_de_jose_extiende_el_MISMO_hilo(self):
+        # 1. nace el hilo (raíz real en el buzón)
+        code, raiz = self._send(self._msg("raíz del hilo aprobado"))
+        self.assertEqual(code, 200)
+        rid = raiz["id"]
+        refs_hilo = [f"jela-in-reply-to:{rid}"] + _saltos(9)  # 10 saltos, raíz = rid
+        # 2. sin aprobación: salto 10 rebota
+        code, r = self._send(self._msg("salto 10 sin OK", refs_hilo, continuar=MOTIVO_OK))
+        self.assertEqual((code, r.get("techo")), (422, True))
+        # 3. aprobación SIN nota rebota; aprobado_por ≠ jose rebota
+        code, r = self._aprobar({"id": rid, "aprobado_por": "jose", "nota": "x"})
+        self.assertEqual(code, 422)
+        code, r = self._aprobar({"id": rid, "aprobado_por": "gilgamesh",
+                                 "nota": "OK de Jose por Telegram 2026-08-31 7am"})
+        self.assertEqual(code, 422)
+        # 4. aprobación buena: el techo del hilo sube a 18
+        code, r = self._aprobar({"id": rid, "aprobado_por": "jose",
+                                 "nota": "OK de Jose por Telegram 2026-08-31 7am — casting pendiente"})
+        self.assertEqual((code, r.get("techo_hilo")), (200, 18))
+        # 5. el MISMO hilo ahora pasa el salto 10 (con motivo, siempre)
+        code, r = self._send(self._msg("salto 10 con OK", refs_hilo, continuar=MOTIVO_OK))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+        # 6. ...pero sin motivo sigue rebotando (la aprobación no exime el motivo)
+        code, r = self._send(self._msg("salto 10 con OK sin motivo", refs_hilo))
+        self.assertEqual(code, 422)
+        # 7. y el salto 19 vuelve a rebotar (la extensión también tiene techo)
+        refs_19 = [f"jela-in-reply-to:{rid}"] + _saltos(18)
+        code, r = self._send(self._msg("salto 19 agota la extensión", refs_19,
+                                       continuar=MOTIVO_OK))
+        self.assertEqual((code, r.get("techo")), (422, True))
+        self.assertIn("9 base + 9 aprobados", r.get("error", ""))
+        # 8. OTRO hilo no hereda la aprobación
+        code, r = self._send(self._msg("otro hilo salto 10", _saltos(10),
+                                       continuar=MOTIVO_OK))
+        self.assertEqual((code, r.get("techo")), (422, True))
 
     def test_motivo_firmado_ok_y_manipulado_BAD(self):
         keys = hub.C.KEYS_FILE
