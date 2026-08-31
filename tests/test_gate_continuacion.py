@@ -5,8 +5,9 @@ Gate de continuación (v2.8.0, Jose 2026-08-31) — prueba en las DOS direccione
 Nacido del eco gilgamesh↔vulcanus (2026-08-30/31, ~700 mensajes en una noche):
 el reply de cierre del turno viajaba como 'text' aunque dijera «hilo detenido»,
 despertaba al otro lado, y así toda la noche. La ley: saltos 1-2 de un hilo
-fluyen libres; del salto 3 en adelante el hub rechaza (422) salvo motivo firmado
-`continuar` de sustancia; pasado el salto 20 aun con motivo se degrada a carta.
+fluyen libres; saltos 3-9 exigen motivo firmado `continuar` de sustancia (422 si
+falta o es acuse); del salto 10 en adelante el hub rechaza SIEMPRE — techo de
+Jose: aprobación por Telegram y, con su OK, hilo NUEVO (send fresco).
 
 Falsabilidad: cada regla se prueba en positivo (lo bueno pasa) Y en negativo
 (lo malo rebota). Un suite que no puede fallar no prueba nada.
@@ -137,16 +138,25 @@ class GateContinuarHTTPTests(unittest.TestCase):
         self.assertEqual((code, r.get("urgency")), (200, "text"))
         self.assertNotIn("urgency_demoted", r)
 
-    def test_jose_exento_del_gate(self):
-        code, r = self._send(self._msg("orden de jose en hilo hondo", _saltos(9),
+    def test_jose_exento_del_gate_incluso_sobre_el_techo(self):
+        code, r = self._send(self._msg("orden de jose en hilo hondo", _saltos(12),
                                        frm="jose", to="gilgamesh"))
         self.assertEqual(code, 200)
 
-    def test_salto_21_con_motivo_valido_degrada_a_carta(self):
-        code, r = self._send(self._msg("cuerpo del hilo interminable", _saltos(21),
+    def test_salto_9_con_motivo_valido_pasa(self):
+        # el borde: 9 saltos es lo MÁXIMO que sostiene un motivo firmado
+        code, r = self._send(self._msg("cuerpo del borde del techo", _saltos(9),
                                        continuar=MOTIVO_OK, urgency="text"))
-        self.assertEqual((code, r.get("urgency")), (200, "carta"))
-        self.assertTrue(r.get("urgency_demoted"))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+
+    def test_salto_10_rebota_aun_con_motivo_valido(self):
+        # techo de Jose: ni el mejor motivo sostiene el salto 10 — Telegram + hilo nuevo
+        code, r = self._send(self._msg("cuerpo del hilo interminable", _saltos(10),
+                                       continuar=MOTIVO_OK, urgency="text"))
+        self.assertEqual((code, r.get("gate")), (422, "continuacion"))
+        self.assertTrue(r.get("techo"))
+        self.assertIn("TELEGRAM", r.get("error", ""))
+        self.assertNotIn("id", r)  # rechazado = NO entra al buzón
 
     def test_motivo_firmado_ok_y_manipulado_BAD(self):
         keys = hub.C.KEYS_FILE

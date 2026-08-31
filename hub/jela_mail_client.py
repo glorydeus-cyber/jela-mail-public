@@ -67,7 +67,9 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita.
     continuar: motivo FIRMADO del gate de continuación (Jose 2026-08-31) — obligatorio
     cuando el hilo lleva >2 saltos entre agentes. Debe decir qué queda pendiente y por
-    qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422)."""
+    qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422).
+    TECHO: >9 saltos el hub rechaza SIEMPRE — aprobación de Jose por Telegram y, con
+    su OK, hilo NUEVO (send fresco) citando el id del viejo."""
     urgency = (urgency or "text").strip().lower()
     # REGLA DURA (Jose, 2026-08-21): TEXTO = default de la casa — despierta y hace fluir la
     # vida. La única excepción estructural es claude-code: no tiene poller ni round-trip,
@@ -194,7 +196,8 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     continuar: motivo del gate de continuación — a partir del salto 3 de un hilo
     entre agentes el hub rechaza la respuesta (422) salvo que este motivo firmado
     diga qué queda pendiente y por qué. Un acuse no pasa. Si no queda trabajo,
-    NO respondas: el silencio cierra el hilo."""
+    NO respondas: el silencio cierra el hilo. TECHO: >9 saltos el hub rechaza
+    SIEMPRE — pide aprobación a Jose por Telegram y abre hilo nuevo con su OK."""
     original = peek(original_id)
     if original.get("error"):
         return original

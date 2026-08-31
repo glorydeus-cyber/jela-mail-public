@@ -20,7 +20,8 @@ Rutas:
                                        continuar: motivo FIRMADO para hilos hondos —
                                        gate de continuación: >2 saltos entre agentes
                                        exige motivo de sustancia (422 si falta o es
-                                       acuse); >20 saltos degrada a carta
+                                       acuse); >9 saltos = 422 SIEMPRE (techo de Jose:
+                                       aprobación por Telegram + hilo nuevo)
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
@@ -38,7 +39,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
@@ -48,11 +49,14 @@ VERSION = "2.8.0"
 # (push normal); del salto 3 en adelante el hub RECHAZA la respuesta salvo que
 # venga con `continuar` — un motivo FIRMADO de sustancia («continuar X porque
 # quedó pendiente Y»). Un acuse no sostiene un hilo. Jose queda exento: un
-# humano no hace eco. Y aun con motivo válido, pasado GATE_TECHO_CARTA el
-# mensaje se degrada a 'carta' (se entrega, pero ya no despierta a nadie): un
-# modelo que aprenda a fabricar motivos tampoco puede sostener el bucle.
+# humano no hace eco. Y pasado GATE_TECHO_JOSE saltos el hub BLOQUEA el hilo
+# aunque el motivo sea válido (Jose 2026-08-31: «a 9+ no deben hablar tanto —
+# si necesitan más yo tengo que aprobarlo, que me envíen un Telegram»): un
+# modelo que aprenda a fabricar motivos tampoco sostiene el bucle, y un hilo
+# de 10 saltos es señal de que la tarea necesita a Jose, no otro reply. Con su
+# OK el trabajo sigue en un hilo NUEVO (send fresco citando el id del viejo).
 GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "2"))
-GATE_TECHO_CARTA = int(os.environ.get("JELA_MAIL_GATE_TECHO_CARTA", "20"))
+GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
 
 # LISTA NEGATIVA (sin contraejemplo, un «SIEMPRE» repetido gana): el motivo se
 # rechaza SOLO si EMPIEZA por un acuse — mismo contrato que _ACUSES_DEL_GATEWAY
@@ -431,18 +435,26 @@ class Handler(BaseHTTPRequestHandler):
             continuar = (b.get("continuar") or "").strip()
             if continuar:
                 msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
-            urgency_demoted = False
             if saltos > GATE_SALTOS_LIBRES and frm != "jose":
+                # techo de Jose PRIMERO: pasado el techo ni el mejor motivo
+                # sostiene el hilo — hace falta la aprobación del humano.
+                if saltos > GATE_TECHO_JOSE:
+                    _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
+                         motivo=continuar[:80], rechazo=True, techo=True)
+                    return self._json(422, {"error": (
+                        f"techo del hilo: {saltos} saltos > {GATE_TECHO_JOSE}. "
+                        "A esta profundidad los agentes no siguen solos: pide la "
+                        "aprobación de Jose por TELEGRAM (di qué hilo es, qué queda "
+                        "pendiente y por qué no puede esperar). Con su OK, abre un "
+                        "hilo NUEVO (send fresco) citando el id de este mensaje. "
+                        "Sin su OK, el hilo queda cerrado aquí."),
+                        "gate": "continuacion", "techo": True, "saltos": saltos})
                 veredicto = _gate_continuar(continuar, saltos)
                 if veredicto:
                     _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
                          motivo=continuar[:80], rechazo=True)
                     return self._json(422, {"error": veredicto,
                                             "gate": "continuacion", "saltos": saltos})
-                if saltos > GATE_TECHO_CARTA and urgency == "text":
-                    # techo duro: se entrega, pero ya no despierta a nadie
-                    urgency = "carta"
-                    urgency_demoted = True
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
             # urgency entra al dedup: re-enviar el mismo texto en OTRO modo es otra
@@ -480,16 +492,11 @@ class Handler(BaseHTTPRequestHandler):
                                 a["_data"], _now()))
                 db.commit()
             _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts),
-                 urgency=urgency, saltos=saltos,
-                 continuar=bool(continuar), demoted=urgency_demoted)
-            out = {"id": mid, "status": "unread", "sig_status": sig_status,
-                   "attachments": len(atts), "urgency": urgency, "saltos": saltos}
-            if urgency_demoted:
-                out["urgency_demoted"] = True
-                out["urgency_demoted_reason"] = (
-                    f"hilo de {saltos} saltos > techo {GATE_TECHO_CARTA}: se entrega "
-                    "como carta (espera Fase 0), ya no despierta a nadie")
-            return self._json(200, out)
+                 urgency=urgency, saltos=saltos, continuar=bool(continuar))
+            return self._json(200, {"id": mid, "status": "unread",
+                                    "sig_status": sig_status,
+                                    "attachments": len(atts), "urgency": urgency,
+                                    "saltos": saltos})
         if u.path == "/check":
             agent = (b.get("agent") or "").lower()
             if not agent:

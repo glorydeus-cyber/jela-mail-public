@@ -105,8 +105,9 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     salvo que `continuar` traiga un motivo firmado de sustancia: 'continuar <qué>
     porque <qué quedó pendiente>'. Un acuse («recibido», «entendido», «ok»,
     «gracias») NO pasa. Si no queda trabajo pendiente, NO envíes: el silencio
-    cierra el hilo. Pasado el salto 20, aun con motivo válido el mensaje se degrada
-    a 'carta' (se entrega sin despertar; urgency_demoted:true).
+    cierra el hilo. TECHO DE JOSE: pasado el salto 9 el hub rechaza SIEMPRE (422,
+    techo:true), aun con motivo válido — pide la aprobación de Jose por TELEGRAM y,
+    con su OK, abre un hilo NUEVO (send fresco) citando el id del viejo.
     Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency
     (+ urgency_forced:true si el código forzó text en un audit)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
@@ -132,8 +133,9 @@ def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
     agentes el hub RECHAZA la respuesta (422) salvo que `continuar` traiga un motivo
     firmado de sustancia: 'continuar <qué> porque <qué quedó pendiente>'. Un acuse
     («recibido», «entendido», «ok», «gracias») NO pasa el gate. Si no queda trabajo
-    pendiente, NO respondas: el silencio cierra el hilo. Pasado el salto 20, aun con
-    motivo válido la respuesta se degrada a 'carta' (urgency_demoted:true)."""
+    pendiente, NO respondas: el silencio cierra el hilo. TECHO DE JOSE: pasado el
+    salto 9 el hub rechaza SIEMPRE (422, techo:true), aun con motivo válido — pide
+    la aprobación de Jose por TELEGRAM y abre un hilo NUEVO con su OK."""
     return MC.reply(original_id, sender, type, subject, body,
                     refs or [], attachments or [], urgency, continuar)
 
