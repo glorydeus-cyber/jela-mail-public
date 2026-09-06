@@ -28,9 +28,11 @@ import jela_mail_sign as S
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIENT = os.path.join(HERE, "jela_mail_client.py")
 ROUTE_DELIVER = os.path.normpath(os.path.join(HERE, "..", "bin", "jela-mail-route-deliver"))
+ORIGIN_DELIVER = os.path.normpath(os.path.join(HERE, "..", "bin", "jela-mail-origin-deliver"))
 HERMES_PY = os.path.expanduser("~/.hermes/hermes-agent/venv/bin/python")
 ROUTE_PREFIX = "jela-route:v1:"
 REPLY_PREFIX = "jela-in-reply-to:"
+ORIGIN_RETRY = int(os.environ.get("JELA_MAIL_ORIGIN_RETRY", "300"))  # seg entre reintentos de espejo fallido
 
 # agentes a servir en ESTA máquina (override por env JELA_MAIL_POLL_AGENTS="a,b")
 POLL_AGENTS = [a.strip() for a in os.environ.get(
@@ -177,11 +179,97 @@ def _route_ref(message):
     return route if has_reply else ""
 
 
+def _origin_ref(message, agent):
+    """Sello `jela-origin:v1:<agent>:<session>:<source>` de un REPLY dirigido a `agent`."""
+    refs = message.get("refs") or []
+    if not any(str(r).startswith(REPLY_PREFIX) for r in refs):
+        return None
+    for r in refs:
+        parsed = MC.parse_origin_ref(r, agent)
+        if parsed:
+            return parsed
+    return None
+
+
+def _run_origin_deliver(payload):
+    delivery_python = HERMES_PY if os.path.exists(HERMES_PY) else sys.executable
+    proc = subprocess.run(
+        [delivery_python, ORIGIN_DELIVER],
+        input=json.dumps(payload, ensure_ascii=False), text=True,
+        capture_output=True, timeout=60, check=False,
+    )
+    try:
+        return json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except Exception:
+        return {"success": False, "error": (proc.stderr or proc.stdout or "sin output").strip()[-600:]}
+
+
+def _deliver_origin_reply(agent, message, dry=False):
+    """Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05).
+
+    Un reply cuyo original salió de una sesión interactiva VIVA del destinatario
+    (sello `jela-origin`, ver jela_mail_client.origin_stamp) se refleja EN esa
+    sesión y NUNCA despierta un Hermes CLI nuevo del originario: el 2026-09-05 esa
+    CLI fantasma leyó la sesión desktop ajena y retiró un pedido por su cuenta.
+
+    Lista NEGATIVA (lo que NO cambia):
+      • un reply SIN sello, o cuyo sello apunta a una sesión ya muerta (ended_at,
+        o sin actividad en la ventana) → camino clásico: wake CLI del destinatario;
+      • un mensaje que no es reply (sin jela-in-reply-to) → camino clásico;
+      • un reply con ruta firmada (jela-route) → route-deliver, como hasta hoy;
+      • sig_status ≠ ok → no se toca (lo revisa el agente real en Fase 0).
+    Si el espejo falla (p.ej. la sesión está en mitad de un turno y hermes_state
+    rechaza la escritura) el reply queda UNREAD y se reintenta pasado ORIGIN_RETRY;
+    tampoco entonces se despierta CLI: hay alguien vivo que puede leerlo.
+    """
+    origin = _origin_ref(message, agent)
+    if not origin:
+        return None
+    if message.get("sig_status") != "ok":
+        return None
+    live = MC.session_is_live(agent, origin["session_id"])
+    if not live:
+        return None
+    mid = str(message.get("id") or "")
+    if dry:
+        print(f"↩️  [dry-run] {agent}: reply {mid} → sesión viva {live['session_id']} "
+              f"({live['source']}); no despierto CLI")
+        return {"success": True, "dry_run": True, "via": "origen",
+                "session_id": live["session_id"]}
+    state = _load_state()
+    last_try = float((state.get("origin_fail") or {}).get(mid, 0) or 0)
+    if time.time() - last_try < ORIGIN_RETRY:
+        return {"success": False, "via": "origen", "session_id": live["session_id"],
+                "error": f"espejo falló hace <{ORIGIN_RETRY}s; reintento diferido", "quiet": True}
+    payload = {
+        "agent": agent, "session_id": live["session_id"],
+        "from_agent": message.get("from_agent", ""),
+        "subject": message.get("subject", ""), "body": message.get("body", ""),
+        "message_id": mid,
+    }
+    try:
+        result = _run_origin_deliver(payload)
+    except Exception as e:
+        result = {"success": False, "error": f"origin-deliver: {type(e).__name__}: {e}"}
+    result["via"] = "origen"
+    result.setdefault("session_id", live["session_id"])
+    if result.get("success"):
+        MC.read(mid)  # ACK: ya está en la sesión viva; nadie lo procesa dos veces
+    else:
+        state.setdefault("origin_fail", {})[mid] = time.time()
+        _save_state(state)
+    return result
+
+
 def _deliver_routed_reply(agent, message, dry=False):
-    """Entrega un reply en su sesión originaria sin despertar un Hermes CLI nuevo."""
+    """Entrega un reply en su sesión originaria sin despertar un Hermes CLI nuevo.
+
+    Dos vías, en este orden: ruta firmada `jela-route` (plataformas gateway, p.ej.
+    Telegram) → route-deliver; si no hay ruta, sello `jela-origin` (sesión
+    desktop/CLI/TUI viva) → origin-deliver. None = ninguna aplica → camino clásico."""
     route = _route_ref(message)
     if not route:
-        return None
+        return _deliver_origin_reply(agent, message, dry=dry)
     if message.get("sig_status") != "ok":
         # Auto-routing exige mensaje firmado. Lo sospechoso lo revisa el agente real.
         return None
@@ -241,16 +329,18 @@ def poll_once(dry=False, verbose=True):
             if routed is None:
                 remaining.append(message)
                 continue
+            via = routed.get("via", "ruta")
             if routed.get("success"):
                 if verbose:
-                    print(f"↩️  {agent}: reply {message.get('id')} → sesión {routed.get('session_id','?')}")
+                    print(f"↩️  {agent}: reply {message.get('id')} → sesión {routed.get('session_id','?')} (vía {via})")
                 fired += 1
             elif routed.get("platform_sent"):
                 print(f"⚠️  {agent}: reply visible pero mirror falló — {routed.get('error')}")
                 fired += 1
-            else:
-                print(f"❌ {agent}: reply route falló; queda unread — {routed.get('error')}")
-            # Los replies con ruta NUNCA caen al wake CLI, aun si falla la entrega.
+            elif not routed.get("quiet"):
+                print(f"❌ {agent}: reply (vía {via}) falló; queda unread — {routed.get('error')}")
+            # Los replies con ruta o con sello de origen vivo NUNCA caen al wake CLI,
+            # aun si falla la entrega: hay una sesión viva que puede leerlos.
         if not remaining:
             continue
         # ── Filtro por urgency: solo 'text' despierta al agente ──

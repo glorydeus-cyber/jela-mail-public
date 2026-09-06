@@ -47,11 +47,16 @@ mcp = FastMCP(
         "actual necesita la respuesta; despierta al agente) · 'carta' = INPUT DIFERIDO "
         "(para otro momento; espera la próxima sesión del agente). Si el humano no "
         "especificó el modo, PREGÚNTALE antes de enviar — nunca asumas diferido. "
-        "ROUND-TRIP: "
-        "cuando Jose diga 'llámalo', 'que revise' o espere respuesta en la sesión "
-        "actual, NO uses jela_mail_send directamente: usa bin/jela-mail-call desde "
-        "terminal para capturar la ruta Hermes firmada. Para responder un mensaje, "
-        "usa jela_mail_reply; hereda destino y ruta sin copiarlos manualmente. "
+        "ROUND-TRIP (dos vías, el código elige): (1) si estás en una sesión interactiva "
+        "VIVA (desktop/CLI/TUI), jela_mail_send la SELLA (ref jela-origin) y el reply se "
+        "refleja EN esa sesión como dato externo — lo ves en tu siguiente turno o con "
+        "jela_mail_inbox; el resultado trae roundtrip='sesion-viva'. Nunca se despierta "
+        "un Hermes CLI nuevo en tu nombre (ley jela:reply-no-engendra-fantasma, Jose "
+        "2026-09-05). (2) Solo desde plataformas gateway (Telegram…), cuando Jose diga "
+        "'llámalo'/'que revise', usa bin/jela-mail-call desde terminal: captura la ruta "
+        "Hermes firmada; desde desktop/CLI falla (sin HERMES_SESSION_CHAT_ID). Para "
+        "responder un mensaje, usa jela_mail_reply; hereda destino, ruta y sello sin "
+        "copiarlos manualmente. "
         "EXCEPCIÓN 'claude-code' (2026-07-26): a claude-code NO se le hace round-trip "
         "ni se le despierta. No tiene perfil Hermes ni figura en POLL_AGENTS del "
         "poller, así que nadie lo levanta cuando le llega correo: su buzón solo se lee "
@@ -94,9 +99,15 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     `context`: REQUERIDO. Rutas de archivos, vaults, sesiones (@session:...), o referencias
     JELA-Brain (source:..., table:..., query:...) que el destinatario necesita para entender
     el mensaje sin tener que buscar.
-    FIRE-AND-FORGET. Si el usuario espera que la respuesta regrese a su sesión actual
-    ('llámalo', 'consúltale', 'que revise'), usa `bin/jela-mail-call` por terminal;
-    los MCP stdio persistentes no ven HERMES_SESSION_* del turno.
+    VUELTA DEL REPLY (Jose 2026-09-05, ley jela:reply-no-engendra-fantasma): si tu agente
+    tiene una sesión interactiva VIVA (desktop/CLI/TUI, actividad reciente), el código sella
+    el envío (ref `jela-origin:v1:<agente>:<sesión>:<source>`) y el reply se refleja EN esa
+    sesión como dato externo; el resultado trae roundtrip='sesion-viva' + origin_session.
+    Lo ves en tu siguiente turno o con jela_mail_inbox. NUNCA se despierta un Hermes CLI
+    nuevo del originario vivo. Sin sesión viva (cron, CLI ya cerrada): roundtrip=false y el
+    reply despierta al agente por el poller, como siempre. `bin/jela-mail-call` (ruta
+    firmada) solo aplica desde plataformas gateway como Telegram: desde desktop/CLI no hay
+    HERMES_SESSION_CHAT_ID y falla — no lo uses ahí.
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil
     Hermes, fuera del poller). Enviarle es fire-and-forget puro; lo leerá cuando Jose
     abra una sesión de Claude Code. Si urge, avisa a Jose por Telegram/Obsidian.
@@ -122,8 +133,9 @@ def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
                     attachments: list[str] | None = None,
                     continuar: str = "") -> dict:
     """Responde a `original_id` por el camino estable. El destino se toma del mensaje
-    original y su ruta Hermes firmada se hereda automáticamente. Marca el original
-    done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
+    original y su ruta Hermes firmada (y su sello de origen jela-origin) se heredan
+    automáticamente: así el reply vuelve a la sesión viva de quien preguntó. Marca el
+    original done y añade correlation `jela-in-reply-to`. Usa SIEMPRE este verbo para replies;
     nunca reconstruyas `to`/refs a mano.
     ESTA TOOL ES LA ÚNICA VÍA DE RESPUESTA (v2.11.0): el texto de cierre de tu turno
     NO viaja por correo (plataforma solo-entrada). Responder es una DECISIÓN — si el

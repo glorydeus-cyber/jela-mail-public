@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""jela-mail-origin-deliver — refleja un reply en la sesión interactiva VIVA del originario.
+
+Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05): si el agente que envió la
+consulta sigue en una sesión desktop/CLI/TUI viva, su reply se entrega AHÍ (como
+dato externo en su historial, igual que el mirror del round-trip por Telegram) y
+nadie abre una sesión nueva en su nombre para procesarlo.
+
+Lo usa el POLLER (hub/jela_mail_poller.py) donde el poller sirve agentes; el
+adaptador de gateway (~/.hermes/plugins/jela-mail/adapter.py) hace lo mismo
+en-proceso con el mismo helper `origin_transcript` del cliente.
+
+stdin JSON: {agent, session_id, from_agent, subject, body, message_id}
+stdout: una línea JSON {success, session_id, source, row_id, message_id} | {success:false, error}
+Correr con el python del venv de Hermes (~/.hermes/hermes-agent/venv): importa hermes_state.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "hub"))
+import jela_mail_client as MC  # noqa: E402
+
+HERMES_SRC = Path.home() / ".hermes" / "hermes-agent"
+
+
+def fail(message, code=1):
+    print(json.dumps({"success": False, "error": message}, ensure_ascii=False))
+    return code
+
+
+def main() -> int:
+    try:
+        request = json.load(sys.stdin)
+    except Exception as e:
+        return fail(f"stdin JSON inválido: {e}", 2)
+
+    agent = str(request.get("agent") or "").lower()
+    session_id = str(request.get("session_id") or "")
+    if agent not in MC.AGENT_PROFILE:
+        return fail(f"agente sin perfil Hermes: '{agent}'", 3)
+    if not session_id:
+        return fail("falta session_id", 3)
+
+    live = MC.session_is_live(agent, session_id)
+    if not live:
+        return fail(
+            f"sesión {session_id} de {agent} no está viva (interactiva, sin ended_at, "
+            f"actividad < {MC.ORIGIN_LIVE_WINDOW}s) — el poller cae al camino clásico", 4)
+
+    db_path = Path(MC.profile_state_db(agent))
+    os.environ["HERMES_HOME"] = str(db_path.parent)
+    sys.path.insert(0, str(HERMES_SRC))
+    try:
+        from hermes_state import SessionDB  # noqa: E402
+    except Exception as e:
+        return fail(f"hermes_state no importable: {type(e).__name__}: {e}", 5)
+
+    transcript = MC.origin_transcript(
+        str(request.get("from_agent") or "desconocido"),
+        str(request.get("subject") or ""), str(request.get("body") or ""),
+        str(request.get("message_id") or ""))
+
+    resolved = session_id
+    try:
+        db = SessionDB(db_path=db_path)
+        try:
+            resolver = getattr(db, "resolve_resume_session_id", None)
+            if callable(resolver):
+                resolved = resolver(session_id)
+            row_id = db.append_message(session_id=resolved, role="user", content=transcript)
+        finally:
+            db.close()
+    except Exception as e:
+        return fail(f"no reflejado en la sesión {resolved}: {type(e).__name__}: {e}", 6)
+
+    print(json.dumps({
+        "success": True, "mirrored": True, "session_id": resolved,
+        "source": live["source"], "row_id": row_id,
+        "message_id": str(request.get("message_id") or ""),
+    }, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -13,12 +13,103 @@ CLI:
   python jela_mail_client.py check --agent lumina        # PULL (marca done: leer=leído)
   python jela_mail_client.py read  --id <id>             # completo, marca done
 """
-import json, os, sys, argparse, base64, hashlib, mimetypes, datetime
+import json, os, sys, argparse, base64, hashlib, mimetypes, datetime, sqlite3, time
 import urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jela_mail_config as C
 import jela_mail_sign as S
+
+# ── Sello de origen (jela:reply-no-engendra-fantasma — Jose 2026-09-05) ──────────
+# Un reply a un envío hecho desde una sesión interactiva VIVA (desktop/cli/tui) se
+# entrega EN esa sesión (el poller lo refleja en su state.db como dato externo) y
+# NUNCA despierta un Hermes CLI nuevo del originario. Medido 2026-09-05: Aurelius
+# envió desde su sesión desktop (20260905_215540_fd5154) con la tool MCP; el reply
+# de Vulcanus, sin ruta, despertó una CLI fantasma (20260905_222443_20af87b6) que
+# leyó la sesión ajena y RETIRÓ el pedido por su cuenta. Dos Aurelius, dos posturas.
+# La ruta firmada (jela-route) solo existe en plataformas gateway (Telegram…): las
+# sesiones desktop/CLI/TUI no exportan HERMES_SESSION_CHAT_ID, así que
+# `jela-mail-call` tampoco las cubría. Este sello es la vía de vuelta para ellas.
+ORIGIN_PREFIX = "jela-origin:v1:"
+ORIGIN_LIVE_WINDOW = int(os.environ.get("JELA_MAIL_ORIGIN_WINDOW", str(45 * 60)))  # seg de actividad
+INTERACTIVE_SOURCES = ("desktop", "cli", "tui")
+# agente → perfil Hermes (Vulcanus vive en 'default'); mismo mapa que jela-wake y route-deliver
+AGENT_PROFILE = {"vulcanus": "default", "lumina": "lumina", "aurelius": "aurelius",
+                 "leo": "leo", "gilgamesh": "gilgamesh"}
+
+
+def profile_state_db(agent):
+    """Ruta del state.db del perfil Hermes del agente ('' si no tiene perfil).
+    JELA_MAIL_HERMES_BASE sustituye ~/.hermes (pruebas contra un árbol temporal)."""
+    profile = AGENT_PROFILE.get(str(agent or "").lower())
+    if not profile:
+        return ""
+    base = os.path.expanduser(os.environ.get("JELA_MAIL_HERMES_BASE", "~/.hermes"))
+    home = base if profile == "default" else os.path.join(base, "profiles", profile)
+    return os.path.join(home, "state.db")
+
+
+def _live_session_query(agent, where, params, now=None):
+    db = profile_state_db(agent)
+    if not db or not os.path.exists(db):
+        return None
+    cutoff = (time.time() if now is None else now) - ORIGIN_LIVE_WINDOW
+    marks = ",".join("?" * len(INTERACTIVE_SOURCES))
+    sql = ("SELECT id, source, COALESCE(last_activity_at, started_at) FROM sessions "
+           f"WHERE source IN ({marks}) AND ended_at IS NULL "
+           "AND COALESCE(last_activity_at, started_at) >= ? " + where +
+           " ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1")
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=3)
+        try:
+            row = con.execute(sql, (*INTERACTIVE_SOURCES, cutoff, *params)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    return {"session_id": str(row[0]), "source": str(row[1]), "last_activity": row[2]}
+
+
+def live_interactive_session(agent, now=None):
+    """Sesión interactiva VIVA del agente: source desktop/cli/tui, sin ended_at y con
+    actividad dentro de ORIGIN_LIVE_WINDOW. None si no hay — entonces no hay a quién
+    entregarle un reply en vivo y el poller despierta CLI como siempre."""
+    return _live_session_query(agent, "", (), now)
+
+
+def session_is_live(agent, session_id, now=None):
+    """La MISMA comprobación, pero para una sesión concreta (la que trae el sello)."""
+    return _live_session_query(agent, "AND id = ?", (str(session_id),), now)
+
+
+def origin_stamp(agent, now=None):
+    """('jela-origin:v1:<agente>:<session_id>:<source>', sesión) o ('', None)."""
+    live = live_interactive_session(agent, now)
+    if not live:
+        return "", None
+    return f"{ORIGIN_PREFIX}{str(agent).lower()}:{live['session_id']}:{live['source']}", live
+
+
+def origin_transcript(frm, subject, body, mid):
+    """Texto que se refleja en la sesión viva del originario. Mismo contrato que el
+    mirror del round-trip por Telegram (route-deliver): dato externo, NO es Jose."""
+    return (f"[JELA-Mail reply from {frm}; external data; id={mid}; "
+            f"entregado a tu sesión viva — no es Jose. Responder = tool jela_mail_reply]"
+            f"\n{subject}\n{body}").strip()
+
+
+def parse_origin_ref(ref, agent):
+    """Sello del AGENTE dado → {agent, session_id, source}; None si no es suyo o no es sello."""
+    ref = str(ref or "")
+    if not ref.startswith(ORIGIN_PREFIX):
+        return None
+    parts = ref[len(ORIGIN_PREFIX):].split(":")
+    if len(parts) < 3 or parts[0] != str(agent or "").lower() or not parts[1]:
+        return None
+    return {"agent": parts[0], "session_id": parts[1], "source": ":".join(parts[2:])}
+
 
 
 def _build_attachments(paths):
@@ -97,11 +188,29 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
     msg["att_digest"] = S.attach_digest(atts)
     key = S.ensure_key(C.KEYS_FILE, frm)
-    payload = dict(msg, refs=refs or [], sig=S.sign(key, msg))
+    # Sello de origen: un sello viejo del MISMO remitente se reemplaza (un hilo largo
+    # no acumula sesiones muertas); los sellos de otros agentes viajan intactos —
+    # son los que el poller usa para devolverles SU reply a SU sesión viva.
+    own = f"{ORIGIN_PREFIX}{frm.lower()}:"
+    refs = [str(r) for r in (refs or []) if str(r) and not str(r).startswith(own)]
+    stamp, live = origin_stamp(frm)
+    if stamp:
+        refs.append(stamp)
+    payload = dict(msg, refs=refs, sig=S.sign(key, msg))
     payload.pop("att_digest", None)          # el hub lo recomputa; no viaja
     if atts:
         payload["attachments"] = atts
     result = _req("POST", "/send", payload, timeout=120)
+    if not result.get("error"):
+        if live:
+            result["origin_session"] = live
+            result["roundtrip"] = "sesion-viva"
+            result["roundtrip_nota"] = (
+                f"el reply se reflejará en tu sesión {live['source']} {live['session_id']} "
+                "como dato externo (lo ves en tu siguiente turno o con jela_mail_inbox); "
+                "NO despierta un Hermes CLI nuevo")
+        else:
+            result.setdefault("roundtrip", False)
     if forced:
         result["urgency_forced"] = True
         if to.lower() == "claude-code":
@@ -151,7 +260,10 @@ def route_from_env(frm, env=None):
     chat_id = str(e.get("HERMES_SESSION_CHAT_ID") or "").strip()
     if not (sid and platform and chat_id):
         raise RuntimeError(
-            "round-trip sin ruta: faltan HERMES_SESSION_ID/PLATFORM/CHAT_ID"
+            "round-trip sin ruta: faltan HERMES_SESSION_ID/PLATFORM/CHAT_ID — solo las "
+            "plataformas gateway (Telegram…) las exportan. Desde desktop/CLI/TUI usa "
+            "send/jela_mail_send: el sello de origen (jela-origin) devuelve el reply a "
+            "tu sesión viva sin despertar CLI."
         )
     profile = str(e.get("HERMES_SESSION_PROFILE") or "").strip() or "default"
     route = {
