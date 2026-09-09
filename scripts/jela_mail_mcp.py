@@ -99,13 +99,15 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
     `context`: REQUERIDO. Rutas de archivos, vaults, sesiones (@session:...), o referencias
     JELA-Brain (source:..., table:..., query:...) que el destinatario necesita para entender
     el mensaje sin tener que buscar.
-    VUELTA DEL REPLY (Jose 2026-09-05, ley jela:reply-no-engendra-fantasma): si tu agente
-    tiene una sesión interactiva VIVA (desktop/CLI/TUI, actividad reciente), el código sella
-    el envío (ref `jela-origin:v1:<agente>:<sesión>:<source>`) y el reply se refleja EN esa
-    sesión como dato externo; el resultado trae roundtrip='sesion-viva' + origin_session.
-    Lo ves en tu siguiente turno o con jela_mail_inbox. NUNCA se despierta un Hermes CLI
-    nuevo del originario vivo. Sin sesión viva (cron, CLI ya cerrada): roundtrip=false y el
-    reply despierta al agente por el poller, como siempre. `bin/jela-mail-call` (ruta
+    VUELTA DEL REPLY (Jose 2026-09-05, ley jela:reply-no-engendra-fantasma; corregida
+    2026-09-08): si tu agente tiene una sesión interactiva VIVA (desktop/CLI/TUI, actividad
+    reciente), el código sella el envío (ref `jela-origin:v1:<agente>:<sesión>:<source>`) y el
+    reply se refleja EN esa sesión como dato externo — también si para entonces la ventana
+    se cerró (Hermes la reabre con resume); el resultado trae roundtrip='sesion-viva' +
+    origin_session. Lo ves en tu siguiente turno, al reabrir esa conversación, o con
+    jela_mail_inbox. NUNCA se abre pareja ni Hermes CLI nuevo en nombre del originario.
+    Sin sesión viva al ENVIAR (cron, CLI ya cerrada): roundtrip=false y el reply despierta
+    al agente por el poller, como siempre. `bin/jela-mail-call` (ruta
     firmada) solo aplica desde plataformas gateway como Telegram: desde desktop/CLI no hay
     HERMES_SESSION_CHAT_ID y falla — no lo uses ahí.
     SALVO `to="claude-code"`: ese buzón NO admite round-trip ni despertar (sin perfil

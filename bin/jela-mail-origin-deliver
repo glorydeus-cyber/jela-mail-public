@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """jela-mail-origin-deliver — refleja un reply en la sesión interactiva VIVA del originario.
 
-Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05): si el agente que envió la
-consulta sigue en una sesión desktop/CLI/TUI viva, su reply se entrega AHÍ (como
-dato externo en su historial, igual que el mirror del round-trip por Telegram) y
-nadie abre una sesión nueva en su nombre para procesarlo.
+Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05, corregida 2026-09-08): el reply a
+un envío hecho desde una sesión desktop/CLI/TUI se entrega en ESA sesión (dato externo en
+su historial, igual que el mirror del round-trip por Telegram) mientras Hermes pueda
+reabrirla (`MC.origin_session(...)["alcanzable"]`: ended_at NULL o end_reason recuperable
+como agent_close/ws_orphan_reap). Nadie abre una sesión nueva en su nombre para procesarlo.
 
 Lo usa el POLLER (hub/jela_mail_poller.py) donde el poller sirve agentes; el
 adaptador de gateway (~/.hermes/plugins/jela-mail/adapter.py) hace lo mismo
@@ -44,11 +45,16 @@ def main() -> int:
     if not session_id:
         return fail("falta session_id", 3)
 
-    live = MC.session_is_live(agent, session_id)
-    if not live:
-        return fail(
-            f"sesión {session_id} de {agent} no está viva (interactiva, sin ended_at, "
-            f"actividad < {MC.ORIGIN_LIVE_WINDOW}s) — el poller cae al camino clásico", 4)
+    try:
+        fila = MC.origin_session(agent, session_id)
+    except Exception as e:
+        return fail(f"state.db de {agent} ilegible: {e} — reintentar, sin wake", 7)
+    if fila is None or not fila.get("alcanzable"):
+        motivo = ("no existe o no es interactiva" if fila is None
+                  else f"cerrada por frontera explícita '{fila.get('end_reason')}' (Hermes no la reabre)")
+        return fail(f"sesión {session_id} de {agent} {motivo} — queda unread para la próxima "
+                    f"sesión viva; NUNCA wake CLI en su nombre (Jose 2026-09-08)", 4)
+    live = {"session_id": fila["session_id"], "source": fila["source"]}
 
     db_path = Path(MC.profile_state_db(agent))
     os.environ["HERMES_HOME"] = str(db_path.parent)
@@ -58,10 +64,13 @@ def main() -> int:
     except Exception as e:
         return fail(f"hermes_state no importable: {type(e).__name__}: {e}", 5)
 
+    estado = str(request.get("estado") or "")
+    if not estado and fila.get("ended_at") is not None:
+        estado = f"cerrada ({fila.get('end_reason') or 'sin razón'}), reabrible por resume"
     transcript = MC.origin_transcript(
         str(request.get("from_agent") or "desconocido"),
         str(request.get("subject") or ""), str(request.get("body") or ""),
-        str(request.get("message_id") or ""))
+        str(request.get("message_id") or ""), estado)
 
     resolved = session_id
     try:

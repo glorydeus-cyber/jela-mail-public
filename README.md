@@ -67,38 +67,57 @@ python3 hub/jela_mail_client.py reply \
 
 Nunca reconstruir `to` o `refs` manualmente. `reply` copia la ruta firmada y añade `jela-in-reply-to:<id>`.
 
-## Vuelta del reply a la sesión VIVA — sello de origen (jela:reply-no-engendra-fantasma, Jose 2026-09-05)
+## Vuelta del reply a la sesión de ORIGEN — sello de origen (jela:reply-no-engendra-fantasma, Jose 2026-09-05; corregida 2026-09-08)
 
-**El hecho que la motiva.** Aurelius envió a Vulcanus con la tool MCP desde su sesión
-**desktop** viva (`20260905_215540_fd5154`). El reply llegó sin ruta; el adaptador de gateway
-lo despachó a la sesión-pareja `par:vulcanus` (`20260905_222443_20af87b6`, history=0) y ese
-segundo Aurelius leyó la sesión ajena y **retiró el pedido por su cuenta**, mientras el primero
-seguía pidiéndole a Jose la orden firmada. `jela-mail-call` no lo habría evitado: las sesiones
-desktop/CLI/TUI **no exportan `HERMES_SESSION_CHAT_ID`** y `route_from_env` falla cerrado.
+**Los dos hechos que la motivan.**
+- *2026-09-05.* Aurelius envió a Vulcanus con la tool MCP desde su sesión **desktop** viva
+  (`20260905_215540_fd5154`). El reply llegó sin ruta; el adaptador lo despachó a la sesión-pareja
+  `par:vulcanus` y ese segundo Aurelius leyó la sesión ajena y **retiró el pedido por su cuenta**.
+- *2026-09-07 22:33.* Con el sello ya en producción, volvió a pasar: Jose cerró la ventana de Hermes
+  Desktop a las 22:31:46, Hermes estampó `ended_at` con `agent_close` a las 22:32:06 (`run_agent.py`,
+  `end_session`) y el reply de Vulcanus llegó a las 22:33:17. La guardia exigía `ended_at IS NULL`,
+  declaró la sesión «muerta» y el reply cayó a la pareja — **en silencio**: ninguna rama dejaba log.
+  Hermes, en cambio, trata `agent_close` como RECUPERABLE (`_RECOVERABLE_END_REASONS` en
+  `hermes_state_common.py`) y reabre esa misma fila con `session.resume`. Jose 2026-09-08: «si es un
+  problema de behavior, el behavior debe ser puesto por código».
 
-**La ley.** Un reply a un envío hecho desde una sesión interactiva viva se entrega **en esa
-sesión** y nunca abre otra (pareja del gateway ni CLI) en nombre del originario.
+**La ley.** Un reply a un envío hecho desde una sesión interactiva se entrega **en esa sesión** —
+mientras Hermes pueda reabrirla — y **nunca** abre otra (pareja del gateway ni CLI) en nombre del
+originario. Que la sesión esté cerrada en ese instante no la convierte en otra conversación.
 
 **El código.**
 
 | Pieza | Qué hace |
 |---|---|
-| `hub/jela_mail_client.py` `send()` | Si el remitente tiene sesión `desktop`/`cli`/`tui` sin `ended_at` y con actividad < 45 min (`JELA_MAIL_ORIGIN_WINDOW`) en su `state.db`, añade el ref `jela-origin:v1:<agente>:<sesión>:<source>`. Resultado: `roundtrip:"sesion-viva"` + `origin_session`; sin sesión viva, `roundtrip:false`. Un sello viejo del mismo remitente se reemplaza; los ajenos viajan intactos y `reply()` los hereda. |
-| `~/.hermes/plugins/jela-mail/adapter.py` `_reply_a_sesion_viva` | Reply firmado con sello **mío** cuya sesión sigue viva → `SessionDB.append_message` (rol `user`, «external data; no es Jose») en ESA sesión + ACK en el hub. **Cero** despachos a la pareja. Espejo fallido → queda unread, reintento a los 300 s, tampoco pareja. |
-| `hub/jela_mail_poller.py` `_deliver_origin_reply` | Lo mismo donde el poller sirve agentes (`JELA_MAIL_POLL_AGENTS`), vía `bin/jela-mail-origin-deliver` (python del venv de Hermes). Nunca cae al wake CLI. |
+| `hub/jela_mail_client.py` `send()` | Para **sellar** sigue la regla de *viva*: sesión `desktop`/`cli`/`tui` sin `ended_at` y con actividad < 45 min (`JELA_MAIL_ORIGIN_WINDOW`) → ref `jela-origin:v1:<agente>:<sesión>:<source>`; resultado `roundtrip:"sesion-viva"` + `origin_session`, o `roundtrip:false`. Un sello viejo del mismo remitente se reemplaza; los ajenos viajan intactos y `reply()` los hereda. Si el `state.db` no se puede leer, no sella y lo dice en el log. |
+| `hub/jela_mail_client.py` `origin_session(agente, sesión)` | La comprobación de la **vuelta**: devuelve la fila del sello con `alcanzable` = `ended_at NULL` **o** `end_reason ∈ RECOVERABLE_END_REASONS` (`agent_close`, `ws_orphan_reap`, `superseded_by_resume`, `startup_orphan_reap`) — la MISMA regla de Hermes. Sin ventana de minutos. `None` si la fila no existe o no es interactiva. Un error de sqlite se **levanta** (`OriginStateError`): callar era pareja. |
+| `~/.hermes/plugins/jela-mail/adapter.py` `_reply_a_sesion_viva` | Reply firmado con sello **mío** → la pareja queda **prohibida**. Sesión alcanzable (viva o cerrada con razón recuperable) → `SessionDB.append_message` en ESA sesión (vía `resolve_resume_session_id`, con nota «sesión cerrada (agent_close), reabrible por resume») + ACK. Frontera explícita (`session_reset`, `/new`) o fila inexistente → queda **unread** para la próxima sesión viva (`jela_mail_inbox`), aviso UNA vez por proceso. `state.db` ilegible o espejo rechazado → unread, reintento a los 300 s. **Cada rama deja una línea de log.** Además, al despachar un pedido nuevo a la pareja, el texto lleva `[Hilo enlazado: <agente> te escribe desde su sesión <source> <id>; tu jela_mail_reply se refleja en ESA sesión]`: las dos sesiones quedan enlazadas y el destinatario sabe que no debe decidir por el otro. |
+| `hub/jela_mail_poller.py` `_deliver_origin_reply` → `bin/jela-mail-origin-deliver` | Lo mismo donde el poller sirve agentes (`JELA_MAIL_POLL_AGENTS`). Con sello mío nunca cae al wake CLI: sin destino → `{success:false, quiet}` y el mensaje queda unread. |
 
-**Lista negativa** (sigue como hasta hoy): mensajes que no son reply · replies sin sello o con
-sello de otro agente · sello cuya sesión murió o lleva > 45 min sin actividad → pareja/wake
-clásico · `sig_status ≠ ok` · `to=claude-code` (sin perfil). El sello **no** es la ruta firmada
-`jela-route` de Telegram: esa sigue mandando cuando existe (route-deliver va primero).
+**Lista negativa** (lo ÚNICO que sigue entrando por la pareja / el wake clásico): mensajes que no son
+reply · replies sin sello o con sello de otro agente · `sig_status ≠ ok` · `to=claude-code` (sin
+perfil). El sello **no** es la ruta firmada `jela-route` de Telegram: esa sigue mandando cuando
+existe (route-deliver va primero). **Ya NO está en la lista:** «sesión con `ended_at`» ni «> 45 min sin
+actividad» — eso fue lo que mandó el reply del 2026-09-07 a la pareja.
 
-**Lo que Jose ve.** El reply aparece en el historial de su sesión viva como dato externo; el
-agente lo procesa en su siguiente turno (o antes, con `jela_mail_inbox`). Que la UI de Hermes
-Desktop lo pinte antes del siguiente turno **no está probado**.
+**Lo que Jose ve.** El reply aparece en el historial de su sesión como dato externo; el agente lo
+procesa en su siguiente turno (o antes, con `jela_mail_inbox`). Si la ventana estaba cerrada, lo ve al
+reabrir esa conversación en Hermes Desktop (resume reabre la misma fila). Que la UI lo pinte antes del
+siguiente turno **no está probado**.
 
-Suites: `tests/test_sello_origen.py` (cliente, poller, E2E del espejo contra un `state.db` real
-de Hermes) y `~/.hermes/plugins/jela-mail/test_adapter.py` §10 (con mutante: guardia apagada →
-el reply cae a la pareja y la suite lo ve).
+**Límite conocido.** Para sellar, `send()` elige la sesión interactiva con actividad más reciente:
+con DOS ventanas de Desktop abiertas a la vez, un envío puede llevar el sello de la otra. El MCP no
+recibe el id de la sesión que lo llama; queda como cabo (candidato: `session_turn_leases`).
+
+**Probado en vivo (2026-09-08 22:12).** Original sellado a una sesión CLI antigua de Aurelius + reply de
+Vulcanus por el hub: el gateway vivo de Aurelius lo reflejó en esa sesión a los 55 s, ACK en el hub
+(`done`), cero despachos a la pareja (`agent.log`: «reflejado en la sesion de origen … sin sesion-pareja»).
+
+Suites: `tests/test_sello_origen.py` (cliente, poller, 3 E2E con el venv de Hermes — uno cierra la
+sesión con el `end_session('agent_close')` REAL de Hermes y comprueba que el espejo entra igual) y
+`~/.hermes/plugins/jela-mail/test_adapter.py` §10 (viva · agent_close · ws_orphan_reap · session_reset ·
+ausente · state.db ilegible · espejo roto · MUTANTE: guardia apagada → el reply cae a la pareja y la
+suite lo ve).
 
 ## Invariantes
 
@@ -111,7 +130,7 @@ el reply cae a la pareja y la suite lo ve).
 
 ## Pruebas
 
-Suite del sello de origen: `tests/test_sello_origen.py` (16 casos, 2 E2E con el venv de Hermes).
+Suite del sello de origen: `tests/test_sello_origen.py` (20 casos, 3 E2E con el venv de Hermes).
 
 ```bash
 ~/Developer/JELA-Corpus/brain/JELA-BRAIN/.venv/bin/python -m unittest discover -s tests

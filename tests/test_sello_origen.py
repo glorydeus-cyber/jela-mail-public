@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05) — el sello de origen.
+"""Ley jela:reply-no-engendra-fantasma (Jose 2026-09-05; corregida 2026-09-08) — el sello de origen.
 
 Hecho medido que motiva la suite: Aurelius envio a Vulcanus desde su sesion DESKTOP
 viva (20260905_215540_fd5154); el reply llego sin ruta y se proceso en una sesion nueva
 (20260905_222443_20af87b6) que RETIRO el pedido por su cuenta. La ruta firmada
 (jela-route) no cubre desktop/CLI/TUI: no exportan HERMES_SESSION_CHAT_ID.
 
+Segundo hecho (2026-09-07 22:33): con el sello ya en produccion, Jose cerro la ventana de
+Desktop, Hermes estampo `agent_close` (recuperable para Hermes) y la guardia, que exigia
+`ended_at IS NULL`, mando el reply a la pareja. Desde hoy la VUELTA usa la regla de Hermes
+(`origin_session(...)["alcanzable"]`), no la ventana de minutos.
+
 Cada caso muere si se quita la pieza que prueba (falsable): sin sello no hay refs;
-sin detector no hay sesion viva; sin la rama del poller el wake CLI vuelve a llamarse.
+sin detector no hay sesion viva; sin la rama del poller el wake CLI vuelve a llamarse;
+con RECOVERABLE_END_REASONS vacio, agent_close vuelve a caer a la pareja.
 """
 import json
 import os
@@ -36,8 +42,9 @@ def _state_db(base, agent, sessions):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, "
-                "started_at REAL NOT NULL, ended_at REAL, last_activity_at REAL)")
-    con.executemany("INSERT INTO sessions VALUES (?,?,?,?,?)", sessions)
+                "started_at REAL NOT NULL, ended_at REAL, last_activity_at REAL, end_reason TEXT)")
+    filas = [tuple(r) + (None,) * (6 - len(r)) for r in sessions]
+    con.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?)", filas)
     con.commit()
     con.close()
     return path
@@ -65,6 +72,42 @@ class SelloOrigenClienteTests(unittest.TestCase):
                 # la ventana manda: la misma sesion, 46 min despues, ya no esta viva
                 self.assertIsNone(client.session_is_live(
                     "aurelius", "s-desktop-viva", now=now + client.ORIGIN_LIVE_WINDOW + 1))
+
+    def test_origin_session_usa_la_regla_de_hermes_no_la_ventana(self):
+        """El 2026-09-07 22:32:06 Hermes cerro la desktop de Aurelius con agent_close al cerrarse
+        la ventana; 71 s despues llego el reply y `ended_at IS NULL` lo mando a la pareja.
+        Hermes reabre esa fila con resume: para la VUELTA cuenta lo mismo que para Hermes."""
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            _state_db(td, "aurelius", [
+                ("s-viva", "desktop", now - 1800, None, now - 120, None),
+                ("s-agent-close", "desktop", now - 1800, now - 71, now - 300, "agent_close"),
+                ("s-reap", "desktop", now - 86400, now - 3600, now - 86000, "ws_orphan_reap"),
+                ("s-reset", "desktop", now - 1800, now - 60, now - 100, "session_reset"),
+                ("s-cli-vieja", "cli", now - 86400 * 45, None, None, None),  # 45 dias: fuera de la ventana
+                ("s-telegram", "telegram", now - 100, None, now - 10, None),
+            ])
+            with patch.dict(os.environ, {"JELA_MAIL_HERMES_BASE": td}):
+                alcanzable = {sid: client.origin_session("aurelius", sid)["alcanzable"]
+                              for sid in ("s-viva", "s-agent-close", "s-reap", "s-reset", "s-cli-vieja")}
+                self.assertEqual(alcanzable, {"s-viva": True, "s-agent-close": True, "s-reap": True,
+                                              "s-reset": False, "s-cli-vieja": True})
+                self.assertEqual(client.origin_session("aurelius", "s-agent-close")["end_reason"], "agent_close")
+                self.assertIsNone(client.origin_session("aurelius", "s-telegram"), "no interactiva")
+                self.assertIsNone(client.origin_session("aurelius", "no-existe"))
+                # la ventana de 45 min sigue mandando para SELLAR: la CLI vieja no sella
+                self.assertNotEqual(client.live_interactive_session("aurelius", now=now)["session_id"], "s-cli-vieja")
+            # state.db ilegible se LEVANTA, no se calla (callar = pareja)
+            with patch.dict(os.environ, {"JELA_MAIL_HERMES_BASE": td}):
+                db = client.profile_state_db("aurelius")
+            with open(db, "wb") as f:
+                f.write(b"esto no es sqlite" * 100)
+            with patch.dict(os.environ, {"JELA_MAIL_HERMES_BASE": td}):
+                with self.assertRaises(client.OriginStateError):
+                    client.origin_session("aurelius", "s-viva")
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"JELA_MAIL_HERMES_BASE": td}):
+            with self.assertRaises(client.OriginStateError):  # sin state.db: tampoco se calla
+                client.origin_session("aurelius", "s-viva")
 
     def test_sin_state_db_o_sin_perfil_no_hay_sesion(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"JELA_MAIL_HERMES_BASE": td}):
@@ -138,7 +181,7 @@ class SelloOrigenPollerTests(unittest.TestCase):
 
     def _poll(self, message, live):
         with patch.object(poller.MC, "inbox", return_value={"messages": [message]}), \
-             patch.object(poller.MC, "session_is_live", return_value=live), \
+             patch.object(poller.MC, "origin_session", side_effect=(live if callable(live) else (lambda *a: live))), \
              patch.object(poller.MC, "read") as read, \
              patch.object(poller, "POLL_AGENTS", ["aurelius"]), \
              patch.object(poller, "_load_state", return_value={}), \
@@ -152,7 +195,8 @@ class SelloOrigenPollerTests(unittest.TestCase):
         return fired, deliver, wake, wake_origin, read, sub
 
     def test_reply_con_sello_de_sesion_viva_se_refleja_y_no_despierta_a_nadie(self):
-        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0}
+        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                "ended_at": None, "end_reason": "", "alcanzable": True}
         fired, deliver, wake, wake_origin, read, sub = self._poll(self.REPLY, live)
         self.assertEqual(fired, 1)
         deliver.assert_called_once()
@@ -164,30 +208,55 @@ class SelloOrigenPollerTests(unittest.TestCase):
         wake_origin.assert_not_called()
         sub.run.assert_not_called()
 
-    def test_reply_con_sello_de_sesion_muerta_cae_al_camino_clasico(self):
-        fired, deliver, wake, wake_origin, read, sub = self._poll(self.REPLY, None)
+    def test_reply_con_sello_de_sesion_cerrada_por_agent_close_se_refleja_igual(self):
+        """El caso del 2026-09-07: Desktop cerrado (agent_close) 71 s antes del reply."""
+        cerrada = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                   "ended_at": 2.0, "end_reason": "agent_close", "alcanzable": True}
+        fired, deliver, wake, wake_origin, read, sub = self._poll(self.REPLY, cerrada)
+        deliver.assert_called_once()
+        self.assertIn("agent_close", deliver.call_args.args[0]["estado"])
+        read.assert_called_once_with("m-reply")
+        wake.assert_not_called()
+
+    def test_reply_con_sello_de_sesion_reset_o_inexistente_queda_unread_sin_wake(self):
+        reset = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                 "ended_at": 2.0, "end_reason": "session_reset", "alcanzable": False}
+        for fila in (reset, None):
+            fired, deliver, wake, wake_origin, read, sub = self._poll(self.REPLY, fila)
+            deliver.assert_not_called()
+            read.assert_not_called()                      # sigue unread para la proxima sesion viva
+            wake.assert_not_called()                      # NUNCA un CLI en nombre del originario
+            self.assertEqual(fired, 0)
+
+    def test_state_db_ilegible_no_despierta_cli_y_reintenta(self):
+        def _rompe(*a):
+            raise client.OriginStateError("database is locked")
+        fired, deliver, wake, wake_origin, read, sub = self._poll(self.REPLY, _rompe)
         deliver.assert_not_called()
         read.assert_not_called()
-        wake.assert_called_once()                         # nadie vivo: se despierta como siempre
+        wake.assert_not_called()
 
     def test_un_pedido_con_sello_pero_sin_in_reply_to_no_es_reply(self):
         pedido = dict(self.REPLY, id="m1", refs=["jela-origin:v1:aurelius:20260905_215540_fd5154:desktop"])
-        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0}
+        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                "ended_at": None, "end_reason": "", "alcanzable": True}
         fired, deliver, wake, wake_origin, read, sub = self._poll(pedido, live)
         deliver.assert_not_called()
         wake.assert_called_once()
 
     def test_sello_de_otro_agente_no_me_aplica(self):
         ajeno = dict(self.REPLY, refs=["jela-origin:v1:leo:s-leo:desktop", "jela-in-reply-to:m1"])
-        live = {"session_id": "s-leo", "source": "desktop", "last_activity": 1.0}
+        live = {"session_id": "s-leo", "source": "desktop", "last_activity": 1.0,
+                "ended_at": None, "end_reason": "", "alcanzable": True}
         fired, deliver, wake, wake_origin, read, sub = self._poll(ajeno, live)
         deliver.assert_not_called()
         wake.assert_called_once()
 
     def test_si_el_espejo_falla_queda_unread_y_tampoco_se_despierta_cli(self):
-        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0}
+        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                "ended_at": None, "end_reason": "", "alcanzable": True}
         with patch.object(poller.MC, "inbox", return_value={"messages": [self.REPLY]}), \
-             patch.object(poller.MC, "session_is_live", return_value=live), \
+             patch.object(poller.MC, "origin_session", return_value=live), \
              patch.object(poller.MC, "read") as read, \
              patch.object(poller, "POLL_AGENTS", ["aurelius"]), \
              patch.object(poller, "_load_state", return_value={}), \
@@ -202,7 +271,8 @@ class SelloOrigenPollerTests(unittest.TestCase):
 
     def test_firma_mala_no_entra_por_el_sello(self):
         malo = dict(self.REPLY, sig_status="BAD")
-        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0}
+        live = {"session_id": "20260905_215540_fd5154", "source": "desktop", "last_activity": 1.0,
+                "ended_at": None, "end_reason": "", "alcanzable": True}
         fired, deliver, wake, wake_origin, read, sub = self._poll(malo, live)
         deliver.assert_not_called()
         read.assert_not_called()
@@ -248,11 +318,46 @@ class OriginDeliverE2ETests(unittest.TestCase):
             self.assertIn("no es Jose", rows[0][1])
             self.assertIn("necesito orden_ref", rows[0][1])
 
-    def test_sesion_muerta_rechaza_sin_escribir(self):
+    def test_sesion_cerrada_por_agent_close_se_refleja_con_su_estado(self):
+        """El caso del 2026-09-07: Hermes estampo agent_close al cerrarse Desktop y el reply
+        llego despues. Se escribe igual y el transcript dice que la sesion estaba cerrada."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "hermes"
+            home = base / "profiles" / "aurelius"
+            home.mkdir(parents=True)
+            env = dict(os.environ, HERMES_HOME=str(home), JELA_MAIL_HERMES_BASE=str(base))
+            boot = subprocess.run(
+                [str(HERMES_PY), "-c",
+                 "import sys; sys.path.insert(0, %r); from hermes_state import SessionDB; "
+                 "db = SessionDB(); db.create_session('20260907_222506_08dbd8', 'desktop'); "
+                 "db.end_session('20260907_222506_08dbd8', 'agent_close'); db.close()"
+                 % str(HERMES_SRC)],
+                env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(boot.returncode, 0, boot.stderr[-800:])
+            db_path = home / "state.db"
+            con = sqlite3.connect(str(db_path))
+            fila = con.execute("SELECT ended_at, end_reason FROM sessions WHERE id='20260907_222506_08dbd8'").fetchone()
+            con.close()
+            self.assertIsNotNone(fila[0], "el control: Hermes de verdad estampa ended_at en agent_close")
+            self.assertEqual(fila[1], "agent_close")
+            req = {"agent": "aurelius", "session_id": "20260907_222506_08dbd8", "from_agent": "vulcanus",
+                   "subject": "Skill instalada", "body": "Instalada y registrada", "message_id": "m-0907"}
+            proc = subprocess.run([str(HERMES_PY), str(ROOT / "bin" / "jela-mail-origin-deliver")],
+                                  input=json.dumps(req), env=env, capture_output=True, text=True, timeout=120)
+            out = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(out.get("success"), f"{out} / {proc.stderr[-800:]}")
+            con = sqlite3.connect(str(db_path))
+            rows = con.execute("SELECT content FROM messages WHERE session_id='20260907_222506_08dbd8'").fetchall()
+            con.close()
+            self.assertEqual(len(rows), 1)
+            self.assertIn("cerrada (agent_close)", rows[0][0])
+            self.assertIn("Instalada y registrada", rows[0][0])
+
+    def test_sesion_con_frontera_explicita_rechaza_sin_escribir(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td) / "hermes"
             (base / "profiles" / "aurelius").mkdir(parents=True)
-            _state_db(str(base), "aurelius", [("s-cerrada", "desktop", time.time() - 100, time.time() - 5, None)])
+            _state_db(str(base), "aurelius", [("s-cerrada", "desktop", time.time() - 100, time.time() - 5, None, "session_reset")])
             env = dict(os.environ, JELA_MAIL_HERMES_BASE=str(base))
             proc = subprocess.run([str(HERMES_PY), str(ROOT / "bin" / "jela-mail-origin-deliver")],
                                   input=json.dumps({"agent": "aurelius", "session_id": "s-cerrada"}),

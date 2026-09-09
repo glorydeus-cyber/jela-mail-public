@@ -212,25 +212,48 @@ def _deliver_origin_reply(agent, message, dry=False):
     sesión y NUNCA despierta un Hermes CLI nuevo del originario: el 2026-09-05 esa
     CLI fantasma leyó la sesión desktop ajena y retiró un pedido por su cuenta.
 
-    Lista NEGATIVA (lo que NO cambia):
-      • un reply SIN sello, o cuyo sello apunta a una sesión ya muerta (ended_at,
-        o sin actividad en la ventana) → camino clásico: wake CLI del destinatario;
-      • un mensaje que no es reply (sin jela-in-reply-to) → camino clásico;
+    Lista NEGATIVA (lo ÚNICO que sigue por el camino clásico, wake CLI):
+      • un reply SIN sello, o con sello de OTRO agente;
+      • un mensaje que no es reply (sin jela-in-reply-to);
       • un reply con ruta firmada (jela-route) → route-deliver, como hasta hoy;
       • sig_status ≠ ok → no se toca (lo revisa el agente real en Fase 0).
-    Si el espejo falla (p.ej. la sesión está en mitad de un turno y hermes_state
-    rechaza la escritura) el reply queda UNREAD y se reintenta pasado ORIGIN_RETRY;
-    tampoco entonces se despierta CLI: hay alguien vivo que puede leerlo.
+    Con MI sello y firma buena NUNCA se despierta CLI (corregido 2026-09-08, Jose: «el
+    behavior debe ser puesto por código»): la sesión del sello se consulta con
+    `MC.origin_session` — la regla de Hermes, ended_at NULL o end_reason recuperable
+    (agent_close/ws_orphan_reap…), no una ventana de minutos. Cerrada por frontera
+    explícita (/new) o inexistente → queda UNREAD para la próxima sesión viva y se avisa
+    (`quiet` para no repetir). Si el espejo falla (p.ej. la sesión está en mitad de un
+    turno y hermes_state rechaza la escritura) el reply queda UNREAD y se reintenta pasado
+    ORIGIN_RETRY; tampoco entonces se despierta CLI.
     """
     origin = _origin_ref(message, agent)
     if not origin:
         return None
     if message.get("sig_status") != "ok":
         return None
-    live = MC.session_is_live(agent, origin["session_id"])
-    if not live:
-        return None
     mid = str(message.get("id") or "")
+    try:
+        fila = MC.origin_session(agent, origin["session_id"])
+    except Exception as e:
+        state = _load_state()
+        state.setdefault("origin_fail", {})[mid] = time.time()
+        _save_state(state)
+        return {"success": False, "via": "origen", "session_id": origin["session_id"],
+                "error": f"state.db ilegible ({e}); queda unread, reintento en {ORIGIN_RETRY}s, sin wake"}
+    if fila is None or not fila.get("alcanzable"):
+        motivo = ("la fila no existe o no es interactiva" if fila is None else
+                  f"cerrada por frontera explícita '{fila.get('end_reason')}'")
+        state = _load_state()
+        vistos = state.setdefault("origin_sin_destino", {})
+        quiet = mid in vistos
+        vistos[mid] = time.time()
+        _save_state(state)
+        return {"success": False, "via": "origen", "session_id": origin["session_id"], "quiet": quiet,
+                "error": f"sesión {origin['session_id']} de {agent}: {motivo}; queda UNREAD para la "
+                         f"próxima sesión viva (jela_mail_inbox), sin wake CLI en su nombre"}
+    live = {"session_id": fila["session_id"], "source": fila["source"],
+            "estado": ("" if fila.get("ended_at") is None else
+                       f"cerrada ({fila.get('end_reason') or 'sin razón'}), reabrible por resume")}
     if dry:
         print(f"↩️  [dry-run] {agent}: reply {mid} → sesión viva {live['session_id']} "
               f"({live['source']}); no despierto CLI")
@@ -245,7 +268,7 @@ def _deliver_origin_reply(agent, message, dry=False):
         "agent": agent, "session_id": live["session_id"],
         "from_agent": message.get("from_agent", ""),
         "subject": message.get("subject", ""), "body": message.get("body", ""),
-        "message_id": mid,
+        "message_id": mid, "estado": live["estado"],
     }
     try:
         result = _run_origin_deliver(payload)

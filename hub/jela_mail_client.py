@@ -13,7 +13,7 @@ CLI:
   python jela_mail_client.py check --agent lumina        # PULL (marca done: leer=leído)
   python jela_mail_client.py read  --id <id>             # completo, marca done
 """
-import json, os, sys, argparse, base64, hashlib, mimetypes, datetime, sqlite3, time
+import json, os, sys, argparse, base64, hashlib, mimetypes, datetime, sqlite3, time, logging
 import urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,6 +33,20 @@ import jela_mail_sign as S
 ORIGIN_PREFIX = "jela-origin:v1:"
 ORIGIN_LIVE_WINDOW = int(os.environ.get("JELA_MAIL_ORIGIN_WINDOW", str(45 * 60)))  # seg de actividad
 INTERACTIVE_SOURCES = ("desktop", "cli", "tui")
+# Razones de cierre que HERMES MISMO trata como recuperables (hermes_state_common.py,
+# `_RECOVERABLE_END_REASONS`): la fila sigue siendo la conversación de Jose y `session.resume`
+# la reabre tal cual. Cerrar la ventana de Hermes Desktop (o perder su websocket) estampa
+# `ended_at` con `agent_close` (run_agent.py, end_session). MEDIDO 2026-09-07: ws cerrado
+# 22:31:46, agent_close 22:32:06, reply de Vulcanus 22:33:17 → `ended_at IS NULL` dijo
+# «muerta» y el reply cayó a la pareja par:vulcanus (it-1475 exigía NULL). Jose 2026-09-08:
+# «si es un problema de behavior, el behavior debe ser puesto por código».
+RECOVERABLE_END_REASONS = ("agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap")
+_log = logging.getLogger("jela_mail_client")
+
+
+class OriginStateError(RuntimeError):
+    """El state.db del agente no se pudo consultar. Se LEVANTA, no se calla: un None aquí
+    era «no hay sesión» y mandaba el reply a la pareja sin dejar rastro."""
 # agente → perfil Hermes (Vulcanus vive en 'default'); mismo mapa que jela-wake y route-deliver
 AGENT_PROFILE = {"vulcanus": "default", "lumina": "lumina", "aurelius": "aurelius",
                  "leo": "leo", "gilgamesh": "gilgamesh"}
@@ -65,11 +79,48 @@ def _live_session_query(agent, where, params, now=None):
             row = con.execute(sql, (*INTERACTIVE_SOURCES, cutoff, *params)).fetchone()
         finally:
             con.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        # Para SELLAR un envío, «no pude leer» equivale a «sin sesión viva» (no se sella y el
+        # resultado lo dice con roundtrip:false) — pero queda en el log, no en silencio.
+        _log.warning("sello de origen: no pude leer %s (%s); el envío sale sin sello", db, exc)
         return None
     if not row:
         return None
     return {"session_id": str(row[0]), "source": str(row[1]), "last_activity": row[2]}
+
+
+def origin_session(agent, session_id):
+    """La sesión que nombra un sello, TAL CUAL está en el state.db del agente — es la
+    comprobación del lado de la VUELTA (adaptador y poller), distinta de la de SELLAR.
+
+    Devuelve {session_id, source, last_activity, ended_at, end_reason, alcanzable} o None si la
+    fila no existe o no es interactiva (desktop/cli/tui). `alcanzable` = `ended_at` NULL o
+    `end_reason` en RECOVERABLE_END_REASONS: la misma regla con que Hermes decide si
+    `session.resume` reabre esa fila. Aquí NO cuenta la ventana de 45 min: el sello se puso
+    cuando la sesión estaba viva, y la conversación de Jose no deja de ser suya porque cerró
+    la ventana o pasó a Telegram — el reply se le pega al historial y lo ve al reabrirla.
+    Un error de sqlite se LEVANTA (OriginStateError) para que quien llama reintente sin
+    despachar a nadie."""
+    db = profile_state_db(agent)
+    if not db or not os.path.exists(db):
+        raise OriginStateError(f"sin state.db para '{agent}': {db or 'perfil desconocido'}")
+    marks = ",".join("?" * len(INTERACTIVE_SOURCES))
+    sql = ("SELECT id, source, COALESCE(last_activity_at, started_at), ended_at, end_reason "
+           f"FROM sessions WHERE id = ? AND source IN ({marks})")
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=3)
+        try:
+            row = con.execute(sql, (str(session_id), *INTERACTIVE_SOURCES)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        raise OriginStateError(f"{db}: {exc}") from exc
+    if not row:
+        return None
+    ended_at, end_reason = row[3], (str(row[4]) if row[4] else "")
+    return {"session_id": str(row[0]), "source": str(row[1]), "last_activity": row[2],
+            "ended_at": ended_at, "end_reason": end_reason,
+            "alcanzable": ended_at is None or end_reason in RECOVERABLE_END_REASONS}
 
 
 def live_interactive_session(agent, now=None):
@@ -92,11 +143,13 @@ def origin_stamp(agent, now=None):
     return f"{ORIGIN_PREFIX}{str(agent).lower()}:{live['session_id']}:{live['source']}", live
 
 
-def origin_transcript(frm, subject, body, mid):
-    """Texto que se refleja en la sesión viva del originario. Mismo contrato que el
-    mirror del round-trip por Telegram (route-deliver): dato externo, NO es Jose."""
+def origin_transcript(frm, subject, body, mid, estado=""):
+    """Texto que se refleja en la sesión del originario. Mismo contrato que el mirror del
+    round-trip por Telegram (route-deliver): dato externo, NO es Jose. `estado` (opcional)
+    dice cómo estaba la sesión al llegar — p.ej. «cerrada (agent_close), reabierta»."""
+    nota = f"; sesión {estado} al llegar" if estado else ""
     return (f"[JELA-Mail reply from {frm}; external data; id={mid}; "
-            f"entregado a tu sesión viva — no es Jose. Responder = tool jela_mail_reply]"
+            f"entregado a tu sesión de origen{nota} — no es Jose. Responder = tool jela_mail_reply]"
             f"\n{subject}\n{body}").strip()
 
 
