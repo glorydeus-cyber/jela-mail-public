@@ -41,6 +41,29 @@ COOLDOWN = int(os.environ.get("JELA_MAIL_POLL_COOLDOWN", "300"))   # seg entre d
 INTERVAL = int(os.environ.get("JELA_MAIL_POLL_INTERVAL", "60"))    # seg entre pasadas en --daemon
 WAKE_TIMEOUT = int(os.environ.get("JELA_MAIL_WAKE_TIMEOUT", "900"))  # seg max por despertar (tareas largas: Vulcanus diagnostica)
 STATE = os.path.join(C.STATE_DIR, "poller-state.json")
+WAKES_DIR = os.path.join(C.STATE_DIR, "wakes")
+
+
+def _despertar_suelto(cmd, agent, env):
+    """Suelta el despertar sin esperarlo (2026-09-10).
+
+    Antes era subprocess.run(timeout=WAKE_TIMEOUT): el poller hacia de verdugo y
+    mataba la sesion a los 900 s. El despertar de Vulcanus con la orden de la
+    noche murio asi, a mitad de trabajo, y su correo quedo sin leer porque la
+    sesion nunca llego al ACK. Un despertar no es una llamada: es una sesion de
+    trabajo, y puede durar horas. Se suelta con start_new_session y su salida va
+    a un log por agente. Los frenos siguen donde estaban: el cooldown lo estampa
+    el poller antes de soltar y jela-wake conserva su limite de tasa.
+    """
+    os.makedirs(WAKES_DIR, exist_ok=True)
+    log = os.path.join(WAKES_DIR, "%s-%s.log" % (agent, time.strftime("%Y%m%d-%H%M%S")))
+    with open(log, "ab") as fh:
+        fh.write(("# despertar %s %s | el techo de %ss ya no es cuchillo\n"
+                  % (agent, time.strftime("%Y-%m-%d %H:%M:%S"), WAKE_TIMEOUT)).encode())
+        subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+    return log
+
 
 
 def _load_state():
@@ -162,8 +185,7 @@ def _wake_origin_agent(route, message, dry=False):
     state[origin] = time.time()
     _save_state(state)
     try:
-        subprocess.run(cmd, timeout=WAKE_TIMEOUT, check=False,
-                       env=dict(os.environ, JELA_WAKE_FORCE="1"))
+        _despertar_suelto(cmd, origin, dict(os.environ, JELA_WAKE_FORCE="1"))
         if not dry:
             print(f"🔔 origin-wake {origin} ← reply {mid} de {reply_agent}")
         return cmd
@@ -395,7 +417,7 @@ def poll_once(dry=False, verbose=True):
             # sin esto, jela-wake lee ese mismo stamp y se salta el despertar
             # (deadlock: desde el endurecimiento 2026-07-15 ningún wake corría).
             env = dict(os.environ, JELA_WAKE_FORCE="1")
-            subprocess.run(cmd, timeout=WAKE_TIMEOUT, check=False, env=env)
+            _despertar_suelto(cmd, agent, env)
             fired += 1
         except Exception as e:
             print(f"❌ {agent}: fallo al despertar — {e}")
