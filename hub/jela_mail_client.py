@@ -337,6 +337,27 @@ def inbox(agent, status="unread", full=False):
     return _req("GET", f"/inbox?agent={agent.lower()}&status={status}{suffix}")
 
 
+def archivo(agent, q="", desde="", limite=50):
+    """EL ARCHIVO: lo que ya paso y el buzon dejo de mostrar (Jose 2026-09-22).
+
+    No lo mires por costumbre. Se abre cuando Jose pide BUSCAR algo viejo: un
+    agente que husmee el archivo en cada turno se vuelve a pagar el contexto que
+    el archivo existe para ahorrar.
+    """
+    from urllib.parse import quote
+    ruta = f"/archivo?agent={agent.lower()}&limite={int(limite)}"
+    if q:
+        ruta += f"&q={quote(q)}"
+    if desde:
+        ruta += f"&desde={quote(desde)}"
+    return _req("GET", ruta)
+
+
+def archivar(agent=None):
+    """Barrido forzado del archivo. Sin agente, barre los cinco buzones."""
+    return _req("POST", "/archivar", {"agent": agent.lower()} if agent else {})
+
+
 def check(agent):
     return _req("POST", "/check", {"agent": agent.lower()})
 
@@ -411,6 +432,13 @@ def main():
     s.add_argument("--attach", action="append", help="ruta a archivo a adjuntar (repetible)")
     i = sub.add_parser("inbox"); i.add_argument("--agent", required=True); i.add_argument("--status", default="unread")
     i.add_argument("--full", action="store_true", help="incluye body+refs sin consumir")
+    ar = sub.add_parser("archivo", help="busca en EL ARCHIVO (lo que el buzon ya no muestra)")
+    ar.add_argument("--agent", required=True)
+    ar.add_argument("--buscar", default="", help="texto en asunto, cuerpo o remitente")
+    ar.add_argument("--desde", default="", help="YYYY-MM-DD")
+    ar.add_argument("--limite", type=int, default=50)
+    az = sub.add_parser("archivar", help="barrido forzado: manda al archivo lo ya pasado")
+    az.add_argument("--agent", default="")
     c = sub.add_parser("check"); c.add_argument("--agent", required=True)
     r = sub.add_parser("read");  r.add_argument("--id", required=True)
     ap = sub.add_parser("aprobar", help="registra el OK de Jose (dado por Telegram): el hilo del mensaje gana 9 rondas más")
@@ -434,6 +462,8 @@ def main():
     if a.cmd == "health": _pp(health())
     elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context, a.continuar))
     elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
+    elif a.cmd == "archivo": _pp(archivo(a.agent, a.buscar, a.desde, a.limite))
+    elif a.cmd == "archivar": _pp(archivar(a.agent or None))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))
     elif a.cmd == "aprobar": _pp(aprobar(a.id, a.nota))

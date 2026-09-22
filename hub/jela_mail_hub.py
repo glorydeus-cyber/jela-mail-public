@@ -29,6 +29,10 @@ Rutas:
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
   POST /read   {id[,agent]}         → mensaje completo + metadata de adjuntos, lo marca 'done'
   GET  /attachment?id=<att_id>      → bytes del adjunto (b64), NO consume
+  GET  /archivo?agent=X[&q=texto][&desde=YYYY-MM-DD][&limite=N]
+                                    → EL ARCHIVO: la unica puerta a lo ya pasado.
+                                       /inbox NO lo devuelve nunca, ni con status=all
+  POST /archivar {[agent]}          → barrido forzado del archivo, ahora mismo
 
 Uso:  python jela_mail_hub.py            (bind/puerto desde jela_mail_config)
 """
@@ -41,7 +45,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.11.0"
+VERSION = "2.12.0"
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
@@ -154,6 +158,34 @@ MAX_DELIVERIES = int(os.environ.get("JELA_MAIL_MAX_DELIVERIES", "2"))
 DEDUP_WINDOW = float(os.environ.get("JELA_MAIL_DEDUP_WINDOW", "600"))
 
 
+# ── EL ARCHIVO (Jose 2026-09-22) ─────────────────────────────────────────────
+# LA LEY: «los correos que ya pasaron deberian pasar a un lugar que los agentes
+# no ven mas a menos que quiera que lo busque».
+#
+# POR QUE, con el numero que la obliga: el 22-sep el poller solto 102 despertares
+# en 8,7 h — 82 de ellos de aurelius drenando correo SIN LEER del 23-jul, 24-jul,
+# 31-jul, 27-ago, 29-ago, 11-sep... uno por despertar, y cada despertar es una
+# sesion Hermes entera. 1.425 llamadas y 138M tokens de cuota Ollama antes de las
+# nueve de la manana. Un buzon que nunca olvida convierte cada atraso en tormenta.
+#
+# EL FRENO ES CODIGO, NO DOCTRINA: un mensaje archivado sale de 'unread', asi que
+# el poller deja de verlo sin saber que existe el archivo; y /inbox EXCLUYE
+# 'archivado' SIEMPRE — tambien con status=all — de modo que ningun cliente puede
+# tropezarse con el. La unica puerta es GET /archivo, que se abre a proposito.
+#
+# LISTA NEGATIVA — lo que el archivo NO hace:
+#   · NO borra. El mensaje queda entero, con su cuerpo y sus adjuntos, buscable.
+#   · NO toca un mensaje EN VUELO ('read' con claimed_at vivo): ese lo esta
+#     trabajando alguien, y matarlo seria la vieja cuchilla de los 900 s.
+#   · NO mete prisa a las cartas: una 'carta' espera Fase 0 y no despierta a
+#     nadie, asi que vive 30 dias, no 3.
+#   · NO decide por remitente ni por hilo: solo por edad y estado.
+ARCHIVO_DIAS_TEXTO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_TEXTO", "3"))
+ARCHIVO_DIAS_CARTA = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CARTA", "30"))
+ARCHIVO_DIAS_CERRADO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CERRADO", "7"))
+ARCHIVO_LIMITE_BUSQUEDA = int(os.environ.get("JELA_MAIL_ARCHIVO_LIMITE", "50"))
+
+
 def _log(event, **kw):
     """Log estructurado JSONL a stdout (lo captura el supervisor). El `id` del
     mensaje ES el correlation ID end-to-end: aparece aquí, en el poller y en el
@@ -195,6 +227,8 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN context TEXT NOT NULL DEFAULT ''")
     if "continuar" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN continuar TEXT NOT NULL DEFAULT ''")
+    if "archived_at" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN archived_at TEXT")
     # ── aprobaciones de Jose por hilo (gate de continuación, v2.10.0) ──
     conn.execute("""CREATE TABLE IF NOT EXISTS gate_aprobaciones(
         id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -376,17 +410,61 @@ class Handler(BaseHTTPRequestHandler):
             full = q.get("full", ["0"])[0].lower() in ("1", "true", "yes")
             if not agent:
                 return self._json(400, {"error": "falta agent"})
+            # EL ARCHIVO NO SE ASOMA POR AQUI (Jose 2026-09-22). Pedirlo por
+            # /inbox no es un descuido que haya que tolerar: es la puerta
+            # equivocada, y el hub lo dice en vez de servirlo callando.
+            if status == "archivado":
+                return self._json(400, {"error":
+                    "el archivo no se lee por /inbox: usa GET /archivo?agent="
+                    f"{agent}[&q=texto][&desde=YYYY-MM-DD]"})
             with _LOCK, _db() as db:
                 _reclaim(db, agent)
+                _archivar(db, agent)
                 if status == "all":
+                    # 'all' significa TODO EL BUZON, no todo lo que hubo nunca:
+                    # lo archivado dejo de ser buzon. Sin este filtro, un cliente
+                    # que pide 'all' resucitaria el atraso entero.
                     rows = db.execute("SELECT * FROM messages WHERE to_agent=? "
-                                      "ORDER BY created", (agent,)).fetchall()
+                                      "AND status!='archivado' ORDER BY created",
+                                      (agent,)).fetchall()
                 else:
                     rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status=? "
                                       "ORDER BY created", (agent, status)).fetchall()
                 messages = ([_row_full(r, _att_meta(db, r["id"])) for r in rows]
                             if full else [_row_meta(r) for r in rows])
             return self._json(200, {"agent": agent, "count": len(rows),
+                                    "messages": messages})
+        if u.path == "/archivo":
+            # LA UNICA PUERTA al correo que ya paso. Se abre a proposito: ningun
+            # agente llega aqui por inercia, solo porque Jose pidio que buscara.
+            q = parse_qs(u.query)
+            agent = (q.get("agent", [""])[0] or "").lower()
+            if not agent:
+                return self._json(400, {"error": "falta agent"})
+            texto = (q.get("q", [""])[0] or "").strip()
+            desde = (q.get("desde", [""])[0] or "").strip()
+            try:
+                limite = min(int(q.get("limite", [ARCHIVO_LIMITE_BUSQUEDA])[0]), 500)
+            except ValueError:
+                limite = ARCHIVO_LIMITE_BUSQUEDA
+            sql = "SELECT * FROM messages WHERE to_agent=? AND status='archivado'"
+            params = [agent]
+            if desde:
+                sql += " AND created >= ?"
+                params.append(desde)
+            if texto:
+                sql += " AND (subject LIKE ? OR body LIKE ? OR from_agent LIKE ?)"
+                like = f"%{texto}%"
+                params += [like, like, like]
+            sql += " ORDER BY created DESC LIMIT ?"
+            params.append(limite)
+            with _LOCK, _db() as db:
+                rows = db.execute(sql, params).fetchall()
+                total = db.execute("SELECT COUNT(*) c FROM messages WHERE to_agent=? "
+                                   "AND status='archivado'", (agent,)).fetchone()["c"]
+                messages = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
+            return self._json(200, {"agent": agent, "archivados_total": total,
+                                    "count": len(rows), "q": texto, "desde": desde,
                                     "messages": messages})
         if u.path == "/attachment":
             q = parse_qs(u.query)
@@ -420,6 +498,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._gate():
             return
         b = self._body()
+        if u.path == "/archivar":
+            # Barrido forzado: el archivo tambien corre solo en cada /inbox, pero
+            # esto lo adelanta (util para vaciar un atraso sin esperar la ronda).
+            agent = (b.get("agent") or "").lower() or None
+            with _LOCK, _db() as db:
+                ids = _archivar(db, agent)
+            return self._json(200, {"ok": True, "agent": agent or "*",
+                                    "archivados": len(ids), "ids": ids[:50]})
         if u.path == "/send":
             frm = (b.get("from") or "").lower()
             to  = (b.get("to") or "").lower()
@@ -662,6 +748,77 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"acked": acked})
         return self._json(404, {"error": "ruta desconocida"})
 
+
+
+def _fecha_comparable(r):
+    """La fecha con la que se juzga una fila, en el formato canonico del hub.
+
+    Primero `created`. Si esa columna no trae el formato (DBs migradas a mano,
+    filas de versiones viejas), cae al sello que el propio id lleva delante:
+    `20260922-084042-...` → `2026-09-22T08:40:42`. Si ninguna de las dos sirve,
+    devuelve None y la fila NO se archiva: no se esconde lo que no se puede
+    fechar — un mensaje sin fecha es un bug que hay que ver, no basura que tapar.
+    """
+    c = (r["created"] or "").strip()
+    if len(c) >= 19 and c[4] == "-" and c[10] == "T":
+        return c[:19]
+    mid = (r["id"] or "")
+    if len(mid) >= 15 and mid[8] == "-":
+        d, h = mid[:8], mid[9:15]
+        if d.isdigit() and h.isdigit():
+            return f"{d[:4]}-{d[4:6]}-{d[6:8]}T{h[:2]}:{h[2:4]}:{h[4:6]}"
+    return None
+
+
+def _corte(dias):
+    return (datetime.datetime.now()
+            - datetime.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _archivar(db, agent=None):
+    """Manda al ARCHIVO lo que ya paso. DEBE llamarse DENTRO de _LOCK.
+
+    Tres relojes, uno por clase de correo (ver la LISTA NEGATIVA en la cabecera):
+
+      'done'/'stuck'        mas viejo que ARCHIVO_DIAS_CERRADO  (7 d)
+      'unread' urgency=text mas viejo que ARCHIVO_DIAS_TEXTO    (3 d)
+      'unread' carta        mas viejo que ARCHIVO_DIAS_CARTA    (30 d)
+
+    'read' NO entra NUNCA: o esta en vuelo, o lo va a rescatar _reclaim. Ese es
+    el candado que impide que esto se vuelva la cuchilla de los 900 s por otra
+    puerta. Devuelve la lista de ids archivados.
+    """
+    where = "status IN ('unread','done','stuck')"
+    params = []
+    if agent:
+        where += " AND to_agent=?"
+        params.append(agent)
+    filas = db.execute(
+        f"SELECT id,created,status,urgency FROM messages WHERE {where}",
+        params).fetchall()
+    c_cerrado = _corte(ARCHIVO_DIAS_CERRADO)
+    c_texto = _corte(ARCHIVO_DIAS_TEXTO)
+    c_carta = _corte(ARCHIVO_DIAS_CARTA)
+    ids = []
+    for r in filas:
+        f = _fecha_comparable(r)
+        if f is None:
+            continue
+        st = r["status"]
+        if st in ("done", "stuck"):
+            limite = c_cerrado
+        elif (r["urgency"] or "carta").strip().lower() == "text":
+            limite = c_texto
+        else:
+            limite = c_carta
+        if f < limite:
+            ids.append(r["id"])
+    if ids:
+        ahora = _now()
+        db.executemany("UPDATE messages SET status='archivado', archived_at=? WHERE id=?",
+                       [(ahora, i) for i in ids])
+        _log("archivado", n=len(ids), ids=ids[:20], agent=agent or "*")
+    return ids
 
 def main():
     global TOKEN
