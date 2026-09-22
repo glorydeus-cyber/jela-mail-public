@@ -192,6 +192,17 @@ ARCHIVO_DIAS_TEXTO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_TEXTO", "1"))
 ARCHIVO_DIAS_CARTA = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CARTA", "7"))
 ARCHIVO_DIAS_CERRADO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CERRADO", "0"))
 ARCHIVO_LIMITE_BUSQUEDA = int(os.environ.get("JELA_MAIL_ARCHIVO_LIMITE", "50"))
+# EL TOPE DEL BUZON (Jose 2026-09-22: «lo que quiero es acotar cuantas cosas estan
+# en ese buzon peligroso a la vez»). Los relojes acotan la EDAD, no el VOLUMEN: en
+# un solo dia pueden entrar quinientos correos y ninguno haber cumplido su plazo.
+# El tope acota el volumen POR CONSTRUCCION — el buzon es una bandeja, no un
+# almacen. Cuando llega el N+1, el mas viejo se va al archivo AUNQUE NO SE HAYA
+# LEIDO, y eso se avisa: nada desaparece en silencio.
+ARCHIVO_TOPE_BUZON = int(os.environ.get("JELA_MAIL_TOPE_BUZON", "5"))
+# GRACIA tras leer (Jose: «max 1 min o dos para que de tiempo a que actuen»).
+# No es cortesia: `reply()` hace peek() del original para heredar su ruta, asi que
+# archivar en el mismo instante en que se marca 'done' romperia TODA respuesta.
+ARCHIVO_GRACIA_LEIDO = float(os.environ.get("JELA_MAIL_ARCHIVO_GRACIA", "120"))
 
 
 def _log(event, **kw):
@@ -237,6 +248,8 @@ def _db():
         conn.execute("ALTER TABLE messages ADD COLUMN continuar TEXT NOT NULL DEFAULT ''")
     if "archived_at" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN archived_at TEXT")
+    if "done_at" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN done_at REAL")
     # ── aprobaciones de Jose por hilo (gate de continuación, v2.10.0) ──
     conn.execute("""CREATE TABLE IF NOT EXISTS gate_aprobaciones(
         id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -506,9 +519,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "falta id"})
             with _LOCK, _db() as db:
                 r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-                if not r:
-                    return self._json(404, {"error": f"sin mensaje id={mid}"})
-                full = _row_full(r, _att_meta(db, mid))
+                if r:
+                    full = _row_full(r, _att_meta(db, mid))
+                    desde = "buzon"
+                else:
+                    # CAE AL ARCHIVO — y esto es lo que permite archivar rapido.
+                    # `reply(original_id)` hace peek() del original para heredar
+                    # `to` y `refs`: si el original ya se archivo y esto devolviera
+                    # 404, se romperia TODA respuesta a un correo archivado, y el
+                    # agente tendria que reconstruir la ruta a mano, que es
+                    # justo lo que la doctrina prohibe.
+                    #
+                    # Y NO contradice la regla de Jose («no se busca en el archivo
+                    # salvo orden explicita»): esto no es BUSCAR, es SEGUIR UNA
+                    # REFERENCIA QUE YA SE TIENE EN LA MANO. Un id concreto, un
+                    # mensaje, sin listar ni recorrer nada. Lo que la regla prohibe
+                    # es ir a pescar al archivo; resolver un reply no es pescar.
+                    db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+                    try:
+                        _esquema_archivo(db)
+                        r = db.execute("SELECT * FROM arch.messages WHERE id=?",
+                                       (mid,)).fetchone()
+                        if not r:
+                            return self._json(404, {"error": f"sin mensaje id={mid}"})
+                        full = _row_full(r, _att_meta_arch(db, mid))
+                    finally:
+                        db.execute("DETACH DATABASE arch")
+                    desde = "archivo"
+            full["desde"] = desde
             return self._json(200, full)
         return self._json(404, {"error": "ruta desconocida"})
 
@@ -663,6 +701,10 @@ class Handler(BaseHTTPRequestHandler):
                                (aid, mid, a["name"], a["mime"], a["size"], a["sha256"],
                                 a["_data"], _now()))
                 db.commit()
+                # EL TOPE, en la puerta de entrada: el buzon no puede crecer sin
+                # limite ni un instante. Se aplica DESPUES del commit del nuevo
+                # mensaje, asi que el recien llegado nunca es el desalojado.
+                _tope_buzon(db, to)
             _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts),
                  urgency=urgency, saltos=saltos, continuar=bool(continuar))
             return self._json(200, {"id": mid, "status": "unread",
@@ -687,8 +729,10 @@ class Handler(BaseHTTPRequestHandler):
                     # cuerpo ya viajó en esta misma respuesta — re-entregarlo no
                     # recupera nada y solo vuelve a despertar al agente con algo que
                     # ya vio). El visibility timeout queda SOLO para vías que no ackean.
-                    db.executemany("UPDATE messages SET status='done', claimed_at=NULL "
-                                   "WHERE id=?", [(i,) for i in ids])
+                    ahora_done = time.time()
+                    db.executemany("UPDATE messages SET status='done', claimed_at=NULL, "
+                                   "done_at=? WHERE id=?",
+                                   [(ahora_done, i) for i in ids])
                     db.commit()
                 # El cuerpo YA viajo en esta respuesta: leido es leido, y lo leido
                 # no se queda en el buzon ni un minuto (Jose 2026-09-22). Se lee
@@ -709,7 +753,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not r:
                     return self._json(404, {"error": f"sin mensaje id={mid}"})
                 atts = _att_meta(db, mid)
-                db.execute("UPDATE messages SET status='done' WHERE id=?", (mid,))
+                db.execute("UPDATE messages SET status='done', done_at=? WHERE id=?",
+                           (time.time(), mid))
                 db.commit()
                 # leido = fuera del buzon, en el acto
                 _archivar(db, r["to_agent"])
@@ -846,7 +891,7 @@ def _archivar(db, agent=None):
         where += " AND to_agent=?"
         params.append(agent)
     filas = db.execute(
-        f"SELECT id,created,status,urgency FROM messages WHERE {where}",
+        f"SELECT id,created,status,urgency,done_at FROM messages WHERE {where}",
         params).fetchall()
     c_cerrado = _corte(ARCHIVO_DIAS_CERRADO)
     c_texto = _corte(ARCHIVO_DIAS_TEXTO)
@@ -855,10 +900,13 @@ def _archivar(db, agent=None):
     for r in filas:
         st = r["status"]
         if st in ("done", "stuck") and ARCHIVO_DIAS_CERRADO <= 0:
-            # EN EL ACTO, sin mirar el reloj ni la fecha. Un mensaje leido no
-            # espera: si esperase un instante, el `<` de abajo lo dejaria una
-            # pasada mas en el buzon, y "inmediatamente" no es "casi".
-            ids.append(r["id"])
+            # Leido = fuera, pasada la GRACIA. Sin la gracia, `reply()` se rompe:
+            # hace peek() del original para heredar la ruta y se lo encontraria
+            # archivado. Una fila sin done_at (legado, o marcada por una via que
+            # no lo sella) se va ya: no hay reloj que esperar.
+            d = r["done_at"]
+            if d is None or (time.time() - float(d)) >= ARCHIVO_GRACIA_LEIDO:
+                ids.append(r["id"])
             continue
         f = _fecha_comparable(r)
         if f is None:
@@ -873,6 +921,13 @@ def _archivar(db, agent=None):
             ids.append(r["id"])
     if not ids:
         return []
+    _mudar_al_archivo(db, ids)
+    _log("archivado", n=len(ids), ids=ids[:20], agent=agent or "*", destino=C.ARCHIVO_DB)
+    return ids
+
+
+def _mudar_al_archivo(db, ids):
+    """El traslado en si. Lo usan _archivar (por reloj) y _tope_buzon (por volumen)."""
     ahora = _now()
     db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
     try:
@@ -908,8 +963,34 @@ def _archivar(db, agent=None):
         raise
     finally:
         db.execute("DETACH DATABASE arch")
-    _log("archivado", n=len(ids), ids=ids[:20], agent=agent or "*", destino=C.ARCHIVO_DB)
-    return ids
+
+
+def _tope_buzon(db, agent):
+    """ACOTA CUANTOS correos hay a la vez en el buzon (Jose 2026-09-22).
+
+    Los relojes acotan la EDAD; esto acota el VOLUMEN, que es lo que de verdad
+    limita el dano: con tope N, la peor tormenta posible son N despertares, no
+    ochenta y dos. Cuando entra el N+1, el MAS VIEJO se muda al archivo aunque
+    no se haya leido — y se registra con su propio evento, porque un correo que
+    nadie leyo y sale del buzon es una perdida y no puede pasar en silencio.
+
+    LISTA NEGATIVA: no toca lo que esta en vuelo ('read'), no elige por remitente
+    ni por importancia (no sabe cual importa: elige por antiguedad, que es lo
+    unico que puede medir sin equivocarse), y con JELA_MAIL_TOPE_BUZON=0 no hace
+    nada — el tope se puede quitar, pero entonces se sabe que se quito.
+    """
+    if ARCHIVO_TOPE_BUZON <= 0:
+        return []
+    filas = db.execute("SELECT id FROM messages WHERE to_agent=? AND status='unread' "
+                       "ORDER BY created DESC", (agent,)).fetchall()
+    if len(filas) <= ARCHIVO_TOPE_BUZON:
+        return []
+    sobran = [r["id"] for r in filas[ARCHIVO_TOPE_BUZON:]]
+    _mudar_al_archivo(db, sobran)
+    _log("tope_buzon", agent=agent, tope=ARCHIVO_TOPE_BUZON, habia=len(filas),
+         desalojados=len(sobran), ids=sobran[:20],
+         aviso="SIN LEER y fuera del buzon por tope; viven en el archivo")
+    return sobran
 
 
 def main():

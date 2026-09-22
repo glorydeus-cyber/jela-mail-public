@@ -201,6 +201,58 @@ class QueSeArchiva(ArchivoBase):
         self.assertNotIn("de-leo", arch)
 
 
+class TopeDelBuzon(ArchivoBase):
+    """«Lo que quiero es acotar cuantas cosas estan en ese buzon peligroso a la
+    vez» (Jose 2026-09-22). Los relojes acotan la EDAD; esto acota el VOLUMEN,
+    que es lo que de verdad limita el dano: con tope N la peor tormenta son N
+    despertares, no ochenta y dos."""
+
+    def test_el_buzon_no_pasa_del_tope(self):
+        with H._db() as db:
+            for i in range(9):
+                _insertar(db, f"m{i}", created=_hace(9 - i))
+            H._tope_buzon(db, "aurelius")
+        self.assertEqual(len(self.en_el_buzon()), H.ARCHIVO_TOPE_BUZON)
+
+    def test_desaloja_a_los_MAS_VIEJOS_y_nunca_al_recien_llegado(self):
+        with H._db() as db:
+            _insertar(db, "el-mas-viejo", created=_hace(9))
+            for i in range(H.ARCHIVO_TOPE_BUZON):
+                _insertar(db, f"medio{i}", created=_hace(5 - i * 0.1))
+            _insertar(db, "el-recien-llegado", created=_hace(0))
+            H._tope_buzon(db, "aurelius")
+        self.assertIn("el-recien-llegado", self.en_el_buzon())
+        self.assertIn("el-mas-viejo", self.archivados())
+
+    def test_el_tope_no_toca_lo_que_esta_en_vuelo(self):
+        with H._db() as db:
+            _insertar(db, "en-vuelo", status="read", created=_hace(9), claimed_at=1.0)
+            for i in range(9):
+                _insertar(db, f"n{i}", created=_hace(8 - i))
+            H._tope_buzon(db, "aurelius")
+        self.assertIn("en-vuelo", self.en_el_buzon())
+
+    def test_el_tope_es_por_agente_no_global(self):
+        with H._db() as db:
+            for i in range(9):
+                _insertar(db, f"a{i}", created=_hace(9 - i), to_agent="aurelius")
+            _insertar(db, "de-leo", created=_hace(9), to_agent="leo")
+            H._tope_buzon(db, "aurelius")
+        self.assertIn("de-leo", self.en_el_buzon())
+
+    def test_con_tope_cero_no_hace_nada_pero_se_sabe(self):
+        tope = H.ARCHIVO_TOPE_BUZON
+        H.ARCHIVO_TOPE_BUZON = 0
+        try:
+            with H._db() as db:
+                for i in range(9):
+                    _insertar(db, f"z{i}", created=_hace(9 - i))
+                self.assertEqual(H._tope_buzon(db, "aurelius"), [])
+            self.assertEqual(len(self.en_el_buzon()), 9)
+        finally:
+            H.ARCHIVO_TOPE_BUZON = tope
+
+
 class PuertasHTTP(ArchivoBase):
     """El archivo por HTTP: /inbox no lo enseña, /archivo sí."""
 
@@ -278,16 +330,67 @@ class PuertasHTTP(ArchivoBase):
         code, d = self._get("/archivo?agent=aurelius&q=algo-que-no-existe")
         self.assertEqual(d["messages"], [])
 
-    def test_check_vacia_el_buzon_y_lo_manda_al_archivo_en_el_acto(self):
-        # La puerta por la que un agente lee su correo. Al salir de aqui, el
-        # buzon queda limpio: ese correo ya no puede volver a despertar a nadie.
+    def test_check_lo_marca_leido_y_deja_de_poder_despertar_a_nadie(self):
+        # Dentro de la GRACIA el mensaje sigue en el buzon — pero ya NO es
+        # 'unread', que es lo unico que el poller mira. O sea: no puede volver a
+        # despertar a nadie ni un segundo despues de leerse.
         with H._db() as db:
             _insertar(db, "recien-llegado", created=_hace(0), subject="urgente")
         code, d = self._post("/check", {"agent": "aurelius"})
         self.assertEqual(code, 200)
         self.assertEqual([m["id"] for m in d["messages"]], ["recien-llegado"])
+        code, d = self._get("/inbox?agent=aurelius&status=unread")
+        self.assertEqual(d["messages"], [])
+
+    def test_dentro_de_la_gracia_el_mensaje_leido_TODAVIA_esta_en_el_buzon(self):
+        # Jose pidio «max 1 min o dos para que de tiempo a que actuen». Sin esta
+        # prueba, la gracia se podria borrar del codigo y la suite seguiria verde.
+        with H._db() as db:
+            _insertar(db, "acabo-de-leerlo", created=_hace(0))
+        self._post("/check", {"agent": "aurelius"})
+        self._get("/inbox?agent=aurelius&status=unread")   # dispara el barrido
+        self.assertIn("acabo-de-leerlo", self.en_el_buzon())
+        self.assertNotIn("acabo-de-leerlo", self.archivados())
+
+    def test_pasada_la_gracia_lo_leido_se_va_al_archivo(self):
+        gracia = H.ARCHIVO_GRACIA_LEIDO
+        H.ARCHIVO_GRACIA_LEIDO = 0        # la gracia se cumple al instante
+        try:
+            with H._db() as db:
+                _insertar(db, "ya-leido", created=_hace(0))
+            self._post("/check", {"agent": "aurelius"})
+            self._get("/inbox?agent=aurelius&status=unread")   # dispara el barrido
+            self.assertEqual(self.en_el_buzon(), set())
+            self.assertIn("ya-leido", self.archivados())
+        finally:
+            H.ARCHIVO_GRACIA_LEIDO = gracia
+
+    def test_dentro_de_la_gracia_el_original_sigue_alcanzable_para_responder(self):
+        # `reply()` hace peek() del original para heredar la ruta. Sin gracia ni
+        # respaldo, archivar rapido romperia TODA respuesta.
+        with H._db() as db:
+            _insertar(db, "voy-a-responder", created=_hace(0))
+        self._post("/check", {"agent": "aurelius"})
+        code, d = self._get("/message?id=voy-a-responder")
+        self.assertEqual(code, 200)
+        self.assertEqual(d["from_agent"], "ignis")
+
+    def test_se_puede_responder_a_un_mensaje_YA_ARCHIVADO(self):
+        # El candado de verdad: aunque el original ya se haya mudado, /message lo
+        # resuelve contra el archivo. Por eso podemos archivar agresivamente.
+        with H._db() as db:
+            _insertar(db, "viejisimo", created=_hace(90))
+            H._archivar(db)
         self.assertEqual(self.en_el_buzon(), set())
-        self.assertIn("recien-llegado", self.archivados())
+        code, d = self._get("/message?id=viejisimo")
+        self.assertEqual(code, 200)
+        self.assertEqual(d["desde"], "archivo")
+        self.assertEqual(d["from_agent"], "ignis")
+        self.assertEqual(d["to_agent"], "aurelius")
+
+    def test_un_id_que_no_existe_sigue_dando_404(self):
+        code, d = self._get("/message?id=no-existe-en-ningun-lado")
+        self.assertEqual(code, 404)
 
     def test_check_devuelve_el_cuerpo_ANTES_de_mudarlo(self):
         # El orden importa: si se archivara antes de leer, /check devolveria vacio.
@@ -296,14 +399,20 @@ class PuertasHTTP(ArchivoBase):
         code, d = self._post("/check", {"agent": "aurelius"})
         self.assertEqual(d["messages"][0]["body"], "el cuerpo entero")
 
-    def test_read_saca_ese_mensaje_del_buzon_en_el_acto(self):
-        with H._db() as db:
-            _insertar(db, "leo-este", created=_hace(0))
-            _insertar(db, "este-no", created=_hace(0))
-        code, d = self._post("/read", {"id": "leo-este"})
-        self.assertEqual(code, 200)
-        self.assertEqual(self.en_el_buzon(), {"este-no"})
-        self.assertIn("leo-este", self.archivados())
+    def test_read_lo_saca_de_unread_y_tras_la_gracia_del_buzon(self):
+        gracia = H.ARCHIVO_GRACIA_LEIDO
+        H.ARCHIVO_GRACIA_LEIDO = 0
+        try:
+            with H._db() as db:
+                _insertar(db, "leo-este", created=_hace(0))
+                _insertar(db, "este-no", created=_hace(0))
+            code, d = self._post("/read", {"id": "leo-este"})
+            self.assertEqual(code, 200)
+            self._get("/inbox?agent=aurelius&status=unread")
+            self.assertEqual(self.en_el_buzon(), {"este-no"})
+            self.assertIn("leo-este", self.archivados())
+        finally:
+            H.ARCHIVO_GRACIA_LEIDO = gracia
 
     def test_archivar_forzado_barre_y_dice_cuantos(self):
         self._sembrar()
