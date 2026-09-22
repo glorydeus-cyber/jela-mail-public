@@ -174,16 +174,23 @@ DEDUP_WINDOW = float(os.environ.get("JELA_MAIL_DEDUP_WINDOW", "600"))
 # no lo ve porque ya no esta donde mira. La unica puerta es GET /archivo, que
 # abre la otra base a proposito y solo cuando alguien la pide.
 #
+# LA REGLA, en una linea (Jose 2026-09-22): EN EL BUZON SOLO VIVE LO NO LEIDO.
+# Lo leido no espera plazo ninguno — sale al archivo en el acto, en el mismo
+# /check o /read que lo marca 'done'. Y lo no leido tiene poco margen, porque el
+# correo es para actuar casi enseguida: un 'text' que lleva un dia sin abrirse ya
+# no es un encargo, es un atraso, y despertar a un agente por el cuesta una sesion
+# entera. Las cartas son la excepcion: no despiertan a nadie y esperan Fase 0, asi
+# que viven una semana.
+#
 # LISTA NEGATIVA — lo que el archivo NO hace:
 #   · NO borra. El mensaje queda entero, con su cuerpo y sus adjuntos, buscable.
 #   · NO toca un mensaje EN VUELO ('read' con claimed_at vivo): ese lo esta
 #     trabajando alguien, y matarlo seria la vieja cuchilla de los 900 s.
-#   · NO mete prisa a las cartas: una 'carta' espera Fase 0 y no despierta a
-#     nadie, asi que vive 30 dias, no 3.
+#   · NO mete prisa a las cartas: una semana, no un dia.
 #   · NO decide por remitente ni por hilo: solo por edad y estado.
-ARCHIVO_DIAS_TEXTO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_TEXTO", "3"))
-ARCHIVO_DIAS_CARTA = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CARTA", "30"))
-ARCHIVO_DIAS_CERRADO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CERRADO", "7"))
+ARCHIVO_DIAS_TEXTO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_TEXTO", "1"))
+ARCHIVO_DIAS_CARTA = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CARTA", "7"))
+ARCHIVO_DIAS_CERRADO = float(os.environ.get("JELA_MAIL_ARCHIVO_DIAS_CERRADO", "0"))
 ARCHIVO_LIMITE_BUSQUEDA = int(os.environ.get("JELA_MAIL_ARCHIVO_LIMITE", "50"))
 
 
@@ -683,7 +690,12 @@ class Handler(BaseHTTPRequestHandler):
                     db.executemany("UPDATE messages SET status='done', claimed_at=NULL "
                                    "WHERE id=?", [(i,) for i in ids])
                     db.commit()
+                # El cuerpo YA viajo en esta respuesta: leido es leido, y lo leido
+                # no se queda en el buzon ni un minuto (Jose 2026-09-22). Se lee
+                # ANTES de mudarlo, porque despues estas filas ya no estan aqui.
                 msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
+                if ids:
+                    _archivar(db, agent)
             if ids:
                 _log("check", agent=agent, ids=ids)
             return self._json(200, {"agent": agent, "count": len(rows),
@@ -699,6 +711,8 @@ class Handler(BaseHTTPRequestHandler):
                 atts = _att_meta(db, mid)
                 db.execute("UPDATE messages SET status='done' WHERE id=?", (mid,))
                 db.commit()
+                # leido = fuera del buzon, en el acto
+                _archivar(db, r["to_agent"])
             full = _row_full(r, atts); full["status"] = "done"
             _log("read", id=mid)
             return self._json(200, full)
@@ -818,9 +832,9 @@ def _archivar(db, agent=None):
 
     Tres relojes, uno por clase de correo (ver la LISTA NEGATIVA de la cabecera):
 
-      'done'/'stuck'        mas viejo que ARCHIVO_DIAS_CERRADO  (7 d)
-      'unread' urgency=text mas viejo que ARCHIVO_DIAS_TEXTO    (3 d)
-      'unread' carta        mas viejo que ARCHIVO_DIAS_CARTA    (30 d)
+      'done'/'stuck'        EN EL ACTO (ARCHIVO_DIAS_CERRADO = 0)
+      'unread' urgency=text mas viejo que ARCHIVO_DIAS_TEXTO    (1 d)
+      'unread' carta        mas viejo que ARCHIVO_DIAS_CARTA    (7 d)
 
     'read' NO entra NUNCA: o esta en vuelo, o lo va a rescatar _reclaim. Ese es el
     candado que impide que esto se vuelva la cuchilla de los 900 s por otra puerta.
@@ -839,10 +853,16 @@ def _archivar(db, agent=None):
     c_carta = _corte(ARCHIVO_DIAS_CARTA)
     ids = []
     for r in filas:
+        st = r["status"]
+        if st in ("done", "stuck") and ARCHIVO_DIAS_CERRADO <= 0:
+            # EN EL ACTO, sin mirar el reloj ni la fecha. Un mensaje leido no
+            # espera: si esperase un instante, el `<` de abajo lo dejaria una
+            # pasada mas en el buzon, y "inmediatamente" no es "casi".
+            ids.append(r["id"])
+            continue
         f = _fecha_comparable(r)
         if f is None:
             continue
-        st = r["status"]
         if st in ("done", "stuck"):
             limite = c_cerrado
         elif (r["urgency"] or "carta").strip().lower() == "text":

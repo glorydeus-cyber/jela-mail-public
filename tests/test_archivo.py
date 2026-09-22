@@ -5,6 +5,9 @@
 
 Lo que esta suite defiende, y por que cada caso existe:
 
+  · LA REGLA (Jose 2026-09-22): en el buzon solo vive LO NO LEIDO. Lo leido sale
+    al archivo en el acto, en el mismo /check o /read. Y lo no leido tiene poco
+    margen: text 1 dia, carta 7.
   · El atraso viejo DESAPARECE del buzon. El 22-sep el poller solto 82
     despertares de aurelius drenando correo sin leer del 23-jul en adelante —
     una sesion Hermes entera por correo, 138M tokens de cuota antes de las 9am.
@@ -116,33 +119,55 @@ class QueSeArchiva(ArchivoBase):
         finally:
             con.close()
 
-    def test_texto_sin_leer_de_un_dia_sigue_en_el_buzon(self):
+    def test_texto_sin_leer_de_unas_horas_sigue_en_el_buzon(self):
         with H._db() as db:
-            _insertar(db, "fresco-texto", created=_hace(1))
+            _insertar(db, "fresco-texto", created=_hace(0.25))
             H._archivar(db)
         self.assertNotIn("fresco-texto", self.archivados())
 
-    def test_carta_de_una_semana_sigue_en_el_buzon(self):
-        # Una carta no despierta a nadie: espera Fase 0. Su reloj son 30 dias.
+    def test_texto_sin_leer_de_dos_dias_ya_es_atraso_y_se_archiva(self):
+        # Un encargo que lleva dos dias sin abrirse no es un encargo: es un
+        # atraso, y despertar a un agente por el cuesta una sesion entera.
         with H._db() as db:
-            _insertar(db, "carta-semana", urgency="carta", created=_hace(7))
+            _insertar(db, "texto-de-dos-dias", created=_hace(2))
             H._archivar(db)
-        self.assertNotIn("carta-semana", self.archivados())
+        self.assertIn("texto-de-dos-dias", self.archivados())
 
-    def test_carta_de_dos_meses_se_archiva(self):
+    def test_carta_de_tres_dias_sigue_en_el_buzon(self):
+        # Una carta no despierta a nadie: espera Fase 0. Su reloj es una semana.
         with H._db() as db:
-            _insertar(db, "carta-vieja", urgency="carta", created=_hace(60))
+            _insertar(db, "carta-fresca", urgency="carta", created=_hace(3))
+            H._archivar(db)
+        self.assertNotIn("carta-fresca", self.archivados())
+
+    def test_carta_de_diez_dias_se_archiva(self):
+        with H._db() as db:
+            _insertar(db, "carta-vieja", urgency="carta", created=_hace(10))
             H._archivar(db)
         self.assertIn("carta-vieja", self.archivados())
 
-    def test_done_de_diez_dias_se_archiva_y_de_dos_no(self):
+    def test_la_carta_aguanta_mas_que_el_texto(self):
+        # Contraste explicito: la MISMA edad, distinto destino.
         with H._db() as db:
-            _insertar(db, "done-viejo", status="done", created=_hace(10))
-            _insertar(db, "done-fresco", status="done", created=_hace(2))
+            _insertar(db, "texto-4d", urgency="text", created=_hace(4))
+            _insertar(db, "carta-4d", urgency="carta", created=_hace(4))
             H._archivar(db)
         arch = self.archivados()
-        self.assertIn("done-viejo", arch)
-        self.assertNotIn("done-fresco", arch)
+        self.assertIn("texto-4d", arch)
+        self.assertNotIn("carta-4d", arch)
+
+    def test_lo_leido_sale_del_buzon_EN_EL_ACTO(self):
+        # Sin plazo y sin mirar la fecha: recien marcado 'done' ya no es buzon.
+        with H._db() as db:
+            _insertar(db, "done-de-ahora", status="done", created=_hace(0))
+            _insertar(db, "done-sin-fecha", status="done", created="fecha rara")
+            _insertar(db, "stuck-de-ahora", status="stuck", created=_hace(0))
+            H._archivar(db)
+        arch = self.archivados()
+        self.assertIn("done-de-ahora", arch)
+        self.assertIn("done-sin-fecha", arch)
+        self.assertIn("stuck-de-ahora", arch)
+        self.assertEqual(self.en_el_buzon(), set())
 
     def test_un_read_en_vuelo_no_se_archiva_nunca(self):
         # El candado contra la cuchilla de los 900s: 'read' es trabajo vivo.
@@ -252,6 +277,33 @@ class PuertasHTTP(ArchivoBase):
         self.assertEqual([m["id"] for m in d["messages"]], ["atraso-de-julio"])
         code, d = self._get("/archivo?agent=aurelius&q=algo-que-no-existe")
         self.assertEqual(d["messages"], [])
+
+    def test_check_vacia_el_buzon_y_lo_manda_al_archivo_en_el_acto(self):
+        # La puerta por la que un agente lee su correo. Al salir de aqui, el
+        # buzon queda limpio: ese correo ya no puede volver a despertar a nadie.
+        with H._db() as db:
+            _insertar(db, "recien-llegado", created=_hace(0), subject="urgente")
+        code, d = self._post("/check", {"agent": "aurelius"})
+        self.assertEqual(code, 200)
+        self.assertEqual([m["id"] for m in d["messages"]], ["recien-llegado"])
+        self.assertEqual(self.en_el_buzon(), set())
+        self.assertIn("recien-llegado", self.archivados())
+
+    def test_check_devuelve_el_cuerpo_ANTES_de_mudarlo(self):
+        # El orden importa: si se archivara antes de leer, /check devolveria vacio.
+        with H._db() as db:
+            _insertar(db, "con-cuerpo", created=_hace(0), body="el cuerpo entero")
+        code, d = self._post("/check", {"agent": "aurelius"})
+        self.assertEqual(d["messages"][0]["body"], "el cuerpo entero")
+
+    def test_read_saca_ese_mensaje_del_buzon_en_el_acto(self):
+        with H._db() as db:
+            _insertar(db, "leo-este", created=_hace(0))
+            _insertar(db, "este-no", created=_hace(0))
+        code, d = self._post("/read", {"id": "leo-este"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.en_el_buzon(), {"este-no"})
+        self.assertIn("leo-este", self.archivados())
 
     def test_archivar_forzado_barre_y_dice_cuantos(self):
         self._sembrar()
