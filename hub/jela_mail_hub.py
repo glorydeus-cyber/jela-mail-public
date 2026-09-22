@@ -12,7 +12,8 @@ Gate de seguridad:
   • firma HMAC del remitente verificada y registrada por mensaje
 
 Rutas:
-  GET  /health                      → {ok, agents, counts}
+  GET  /health                      → {ok, version, agents, unread, desalojados_7d, fuentes(sha256 de
+                                       los .py del hub: el candado de deriva repo<->hub vivo), archivo}
   POST /send   {from,to,type,subject,body,refs,sig,attachments[,urgency,context,continuar]}
                                        → {id, status, sig_status, attachments, urgency, saltos}
                                        attachments=[{name,mime,data(b64)[,sha256]}]
@@ -25,6 +26,8 @@ Rutas:
   POST /aprobar {id,aprobado_por:'jose',nota} → registra el OK de Jose: el hilo de ese
                                        mensaje gana 9 rondas más (cada una con motivo)
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
+                                       + desalojados_sin_leer_7d: cuantos correos SIN LEER le
+                                       saco el tope del buzon en 7 dias (viven en el archivo)
   GET  /message?id=<id>              → mensaje completo, NO consume
   POST /check  {agent}              → trae no-leídos CON cuerpo + metadata de adjuntos, los marca 'done' (PULL: leer=leído)
   POST /read   {id[,agent]}         → mensaje completo + metadata de adjuntos, lo marca 'done'
@@ -45,7 +48,31 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.12.0"
+VERSION = "2.12.1"
+
+
+def _sha_fuentes():
+    """sha256 de cada .py del directorio del hub. Sale por /health.
+
+    EL CANDADO DE DERIVA (Jose 2026-09-22: «unir en codigo estos dos mail de manera
+    que no se pueda cambiar uno sin el otro»). El hub vivo corre en la finca desde
+    una COPIA del repo, sin sync: el 22-sep el repo estaba en 2.12.0 y el hub vivo
+    en 2.11.0, y nadie lo sabia hasta preguntar. Con esto el hub publica la huella
+    exacta de lo que esta ejecutando y `bin/jela-mail-drift` la compara con el
+    repo: distinto = rojo. No es doctrina: es un comando con exit code."""
+    d = os.path.dirname(os.path.abspath(__file__))
+    out = {}
+    for n in sorted(os.listdir(d)):
+        if n.endswith(".py"):
+            try:
+                with open(os.path.join(d, n), "rb") as f:
+                    out[n] = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                pass
+    return out
+
+
+FUENTES = _sha_fuentes()
 
 # ── gate de continuación (Jose 2026-08-31) ───────────────────────────────────
 # Un eco agente↔agente vive de respuestas automáticas: A responde a B, B a A,
@@ -427,8 +454,17 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK, _db() as db:
                 rows = db.execute("SELECT to_agent,COUNT(*) c FROM messages "
                                   "WHERE status='unread' GROUP BY to_agent").fetchall()
-            return self._json(200, {"ok": True, "version": VERSION, "agents": C.AGENTS,
-                                    "unread": {r["to_agent"]: r["c"] for r in rows}})
+                # Los desalojos del tope son correo SIN LEER que salio del buzon:
+                # aqui es donde Jose (la consola, los sensores) los ve. Si el
+                # archivo no abre, /health sigue respondiendo y lo dice.
+                desal = _desalojos_seguro(db)
+            out = {"ok": True, "version": VERSION, "agents": C.AGENTS,
+                   "unread": {r["to_agent"]: r["c"] for r in rows},
+                   "desalojados_7d": desal.get("conteo"),
+                   "fuentes": FUENTES, "archivo": C.ARCHIVO_DB}
+            if desal.get("error"):
+                out["archivo_error"] = desal["error"]
+            return self._json(200, out)
         if not self._gate():
             return
         if u.path == "/inbox":
@@ -447,7 +483,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"{agent}[&q=texto][&desde=YYYY-MM-DD]"})
             with _LOCK, _db() as db:
                 _reclaim(db, agent)
-                _archivar(db, agent)
+                _sin_romper_la_lectura(_archivar, db, agent)
                 if status == "all":
                     # 'all' significa TODO EL BUZON, no todo lo que hubo nunca:
                     # lo archivado dejo de ser buzon. Sin este filtro, un cliente
@@ -460,8 +496,13 @@ class Handler(BaseHTTPRequestHandler):
                                       "ORDER BY created", (agent, status)).fetchall()
                 messages = ([_row_full(r, _att_meta(db, r["id"])) for r in rows]
                             if full else [_row_meta(r) for r in rows])
-            return self._json(200, {"agent": agent, "count": len(rows),
-                                    "messages": messages})
+                desal = _desalojos_seguro(db, agent)
+            out = {"agent": agent, "count": len(rows), "messages": messages,
+                   "desalojados_sin_leer_7d": (desal["conteo"].get(agent, 0)
+                                               if desal.get("conteo") is not None else None)}
+            if desal.get("error"):
+                out["archivo_error"] = desal["error"]
+            return self._json(200, out)
         if u.path == "/archivo":
             # LA UNICA PUERTA al correo que ya paso. Se abre a proposito: ningun
             # agente llega aqui por inercia, solo porque Jose pidio que buscara.
@@ -560,8 +601,14 @@ class Handler(BaseHTTPRequestHandler):
             # Barrido forzado: el archivo tambien corre solo en cada /inbox, pero
             # esto lo adelanta (util para vaciar un atraso sin esperar la ronda).
             agent = (b.get("agent") or "").lower() or None
-            with _LOCK, _db() as db:
-                ids = _archivar(db, agent)
+            try:
+                with _LOCK, _db() as db:
+                    ids = _archivar(db, agent)
+            except Exception as e:  # noqa: BLE001
+                _log("archivo_error", paso="archivar_forzado", error=f"{type(e).__name__}: {e}",
+                     destino=C.ARCHIVO_DB)
+                return self._json(500, {"error": f"el archivo no se pudo escribir: "
+                                        f"{type(e).__name__}: {e}", "destino": C.ARCHIVO_DB})
             return self._json(200, {"ok": True, "agent": agent or "*",
                                     "archivados": len(ids), "ids": ids[:50]})
         if u.path == "/send":
@@ -704,7 +751,9 @@ class Handler(BaseHTTPRequestHandler):
                 # EL TOPE, en la puerta de entrada: el buzon no puede crecer sin
                 # limite ni un instante. Se aplica DESPUES del commit del nuevo
                 # mensaje, asi que el recien llegado nunca es el desalojado.
-                _tope_buzon(db, to)
+                # Y si el archivo no abre, el correo ya esta guardado: el tope se
+                # aplica en la siguiente entrada, el /send no falla.
+                _sin_romper_la_lectura(_tope_buzon, db, to)
             _log("send", id=mid, frm=frm, to=to, sig=sig_status, atts=len(atts),
                  urgency=urgency, saltos=saltos, continuar=bool(continuar))
             return self._json(200, {"id": mid, "status": "unread",
@@ -739,7 +788,12 @@ class Handler(BaseHTTPRequestHandler):
                 # ANTES de mudarlo, porque despues estas filas ya no estan aqui.
                 msgs = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
                 if ids:
-                    _archivar(db, agent)
+                    # Los cuerpos ya estan en `msgs` y los 'done' ya estan
+                    # commiteados: si el archivo falla aqui, la respuesta sale
+                    # igual. Sin esta proteccion, /check marcaba 'done', moria en
+                    # el ATTACH y el cuerpo nunca llegaba: correo PERDIDO (medido
+                    # en la revision adversaria del 2026-09-22).
+                    _sin_romper_la_lectura(_archivar, db, agent)
             if ids:
                 _log("check", agent=agent, ids=ids)
             return self._json(200, {"agent": agent, "count": len(rows),
@@ -756,8 +810,9 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("UPDATE messages SET status='done', done_at=? WHERE id=?",
                            (time.time(), mid))
                 db.commit()
-                # leido = fuera del buzon, en el acto
-                _archivar(db, r["to_agent"])
+                # leido = fuera del buzon, en el acto (y si el archivo no abre,
+                # el mensaje ya se leyo y ya es 'done': la respuesta sale igual)
+                _sin_romper_la_lectura(_archivar, db, r["to_agent"])
             full = _row_full(r, atts); full["status"] = "done"
             _log("read", id=mid)
             return self._json(200, full)
@@ -858,12 +913,40 @@ def _esquema_archivo(db):
                "SELECT * FROM main.messages WHERE 0")
     db.execute("CREATE TABLE IF NOT EXISTS arch.attachments AS "
                "SELECT * FROM main.attachments WHERE 0")
-    cols = {r["name"] for r in db.execute("PRAGMA arch.table_info(messages)").fetchall()}
-    faltan = [c["name"] for c in db.execute("PRAGMA main.table_info(messages)").fetchall()
-              if c["name"] not in cols]
-    for c in faltan:
-        db.execute(f"ALTER TABLE arch.messages ADD COLUMN {c}")
+    for tabla in ("messages", "attachments"):
+        # Las DOS tablas siguen las migraciones del buzon. Antes solo `messages`
+        # lo hacia: una columna nueva en `attachments` rompia TODO archivado con
+        # adjuntos, y con el, /inbox del agente (revision adversaria 2026-09-22).
+        cols = {r["name"] for r in db.execute(f"PRAGMA arch.table_info({tabla})").fetchall()}
+        for c in db.execute(f"PRAGMA main.table_info({tabla})").fetchall():
+            if c["name"] not in cols:
+                db.execute(f"ALTER TABLE arch.{tabla} ADD COLUMN {c['name']} {c['type'] or ''}")
+        # LA CLAVE. `CREATE TABLE ... AS SELECT` clona columnas, NO la PRIMARY KEY:
+        # sin ella `INSERT OR REPLACE` nunca reemplaza, inserta otra fila, y el
+        # «la proxima pasada lo limpia» del corte entre copiar y borrar dejaba DOS
+        # copias en el archivo (medido). Un indice UNIQUE sobre `id` es lo que
+        # hace que REPLACE reemplace. Un archivo legado con duplicados se sanea
+        # antes de poder crear el indice; se conserva la copia mas reciente.
+        idx = {r["name"] for r in db.execute(f"PRAGMA arch.index_list({tabla})").fetchall()}
+        if f"ux_{tabla}_id" not in idx:
+            db.execute(f"DELETE FROM arch.{tabla} WHERE rowid NOT IN "
+                       f"(SELECT MAX(rowid) FROM arch.{tabla} GROUP BY id)")
+            db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS arch.ux_{tabla}_id ON {tabla}(id)")
     db.execute("CREATE INDEX IF NOT EXISTS arch.idx_arch_to ON messages(to_agent,created)")
+    # EL LIBRO DE DESALOJOS: correo SIN LEER que el tope saco del buzon. Antes el
+    # aviso era un print a stdout que en la finca acaba en hub.out, un fichero que
+    # nadie lee: «nada desaparece en silencio» era falso. Ahora queda en una tabla
+    # y sale por /health (Jose, consola, sensores) y por /inbox del propio agente.
+    db.execute("""CREATE TABLE IF NOT EXISTS arch.desalojos(
+        id TEXT NOT NULL, to_agent TEXT, from_agent TEXT, subject TEXT,
+        created TEXT, urgency TEXT, desalojado_at TEXT NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS arch.idx_desalojos_to "
+               "ON desalojos(to_agent,desalojado_at)")
+    # El saneo de arriba es DML y abre una transaccion implicita; un DETACH con
+    # ella abierta falla con «database arch is locked». Se cierra aqui, para que
+    # el primer contacto con un archivo nuevo no salga en rojo (lo pillo el
+    # envoltorio protector tragandoselo: un sensor que calla no es un sensor).
+    db.commit()
 
 
 def _archivar(db, agent=None):
@@ -926,8 +1009,10 @@ def _archivar(db, agent=None):
     return ids
 
 
-def _mudar_al_archivo(db, ids):
-    """El traslado en si. Lo usan _archivar (por reloj) y _tope_buzon (por volumen)."""
+def _mudar_al_archivo(db, ids, motivo="reloj"):
+    """El traslado en si. Lo usan _archivar (por reloj) y _tope_buzon (por volumen).
+    Con motivo='tope' apunta ademas cada id en `arch.desalojos`: eso es correo que
+    nadie leyo y sale del buzon, y tiene que quedar donde se vea."""
     ahora = _now()
     db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
     try:
@@ -951,6 +1036,10 @@ def _mudar_al_archivo(db, ids):
                        f"SELECT {att_lista} FROM main.attachments WHERE msg_id IN ({q})", lote)
             db.execute(f"INSERT OR REPLACE INTO arch.messages({lista}) "
                        f"SELECT {sel} FROM main.messages WHERE id IN ({q})", [ahora] + lote)
+            if motivo == "tope":
+                db.execute("INSERT INTO arch.desalojos(id,to_agent,from_agent,subject,created,"
+                           "urgency,desalojado_at) SELECT id,to_agent,from_agent,subject,created,"
+                           f"urgency,? FROM main.messages WHERE id IN ({q})", [ahora] + lote)
         db.commit()
         for i in range(0, len(ids), 200):
             lote = ids[i:i + 200]
@@ -986,11 +1075,63 @@ def _tope_buzon(db, agent):
     if len(filas) <= ARCHIVO_TOPE_BUZON:
         return []
     sobran = [r["id"] for r in filas[ARCHIVO_TOPE_BUZON:]]
-    _mudar_al_archivo(db, sobran)
+    _mudar_al_archivo(db, sobran, motivo="tope")
     _log("tope_buzon", agent=agent, tope=ARCHIVO_TOPE_BUZON, habia=len(filas),
          desalojados=len(sobran), ids=sobran[:20],
          aviso="SIN LEER y fuera del buzon por tope; viven en el archivo")
     return sobran
+
+
+def _sin_romper_la_lectura(fn, db, *args):
+    """LEER NUNCA DEPENDE DE ESCRIBIR EN EL ARCHIVO (revision adversaria 2026-09-22).
+
+    /inbox, /check, /read y /send llaman al archivado como paso secundario. Si el
+    archivo no abre (disco lleno, fichero bloqueado por Defender o un backup en
+    Windows, permisos, corrupcion), ese paso falla y la ruta principal TIENE que
+    salir igual: medido, sin esto /inbox devolvia RemoteDisconnected (buzon a
+    oscuras) y /check marcaba 'done', hacia commit y moria antes de entregar el
+    cuerpo: correo perdido. Aqui el fallo se registra (`archivo_error`) y se
+    devuelve []; la siguiente pasada vuelve a intentar el archivado.
+    Misma ley que el aviso de stuck del 2026-07-25: leer un buzon nunca puede
+    depender de que otra cosa se pueda escribir."""
+    try:
+        return fn(db, *args)
+    except Exception as e:  # noqa: BLE001
+        _log("archivo_error", paso=fn.__name__, error=f"{type(e).__name__}: {e}",
+             destino=C.ARCHIVO_DB)
+        for limpieza in ("ROLLBACK", "DETACH DATABASE arch"):
+            try:
+                db.execute(limpieza)
+            except Exception:  # noqa: BLE001
+                pass
+        return []
+
+
+def _desalojos_seguro(db, agent=None, dias=7):
+    """Conteo de desalojos del tope por agente en los ultimos `dias`, leido del
+    archivo. Nunca lanza: si el archivo no abre devuelve {"conteo": None, "error"}."""
+    corte = _corte(dias)
+    sql = "SELECT to_agent, COUNT(*) c FROM arch.desalojos WHERE desalojado_at >= ?"
+    params = [corte]
+    if agent:
+        sql += " AND to_agent=?"
+        params.append(agent)
+    sql += " GROUP BY to_agent"
+    try:
+        db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+        try:
+            _esquema_archivo(db)
+            rows = db.execute(sql, params).fetchall()
+        finally:
+            db.execute("DETACH DATABASE arch")
+        return {"conteo": {r["to_agent"]: r["c"] for r in rows}}
+    except Exception as e:  # noqa: BLE001
+        for limpieza in ("ROLLBACK", "DETACH DATABASE arch"):
+            try:
+                db.execute(limpieza)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"conteo": None, "error": f"{type(e).__name__}: {e}"}
 
 
 def main():
