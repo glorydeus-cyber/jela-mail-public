@@ -56,16 +56,30 @@ class ArchivoBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self._db_original = C.DB_PATH
+        self._arch_original = C.ARCHIVO_DB
         C.DB_PATH = str(Path(self._tmp.name) / "hub-test.db")
+        C.ARCHIVO_DB = str(Path(self._tmp.name) / "archivo-test.db")
 
     def tearDown(self):
         C.DB_PATH = self._db_original
+        C.ARCHIVO_DB = self._arch_original
         self._tmp.cleanup()
 
     def archivados(self):
+        """Los ids que viven en jela-mail-archivo.db — la OTRA base."""
+        import sqlite3
+        if not Path(C.ARCHIVO_DB).exists():
+            return set()
+        con = sqlite3.connect(C.ARCHIVO_DB)
+        try:
+            return {r[0] for r in con.execute("SELECT id FROM messages").fetchall()}
+        finally:
+            con.close()
+
+    def en_el_buzon(self):
+        """Los ids que quedan en jela-mail.db."""
         with H._db() as db:
-            return {r["id"] for r in db.execute(
-                "SELECT id FROM messages WHERE status='archivado'").fetchall()}
+            return {r["id"] for r in db.execute("SELECT id FROM messages").fetchall()}
 
 
 class QueSeArchiva(ArchivoBase):
@@ -74,6 +88,33 @@ class QueSeArchiva(ArchivoBase):
             _insertar(db, "viejo-texto", created=_hace(5))
             H._archivar(db)
         self.assertIn("viejo-texto", self.archivados())
+
+    def test_lo_archivado_SALE_del_buzon_no_se_queda_marcado(self):
+        # El corazon del cambio de Jose: mover, no marcar. Si la fila sigue en
+        # jela-mail.db, el buzon puede ensenarla por descuido.
+        with H._db() as db:
+            _insertar(db, "se-va", created=_hace(5))
+            _insertar(db, "se-queda", created=_hace(0))
+            H._archivar(db)
+        self.assertEqual(self.en_el_buzon(), {"se-queda"})
+        self.assertEqual(self.archivados(), {"se-va"})
+
+    def test_el_adjunto_viaja_con_su_mensaje(self):
+        import sqlite3
+        with H._db() as db:
+            _insertar(db, "con-adjunto", created=_hace(5))
+            db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data) "
+                       "VALUES(?,?,?,?,?,?,?)",
+                       ("att-1", "con-adjunto", "x.txt", "text/plain", 3, "abc", b"hola"))
+            H._archivar(db)
+        with H._db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0], 0)
+        con = sqlite3.connect(C.ARCHIVO_DB)
+        try:
+            self.assertEqual(con.execute(
+                "SELECT COUNT(*) FROM attachments WHERE msg_id='con-adjunto'").fetchone()[0], 1)
+        finally:
+            con.close()
 
     def test_texto_sin_leer_de_un_dia_sigue_en_el_buzon(self):
         with H._db() as db:

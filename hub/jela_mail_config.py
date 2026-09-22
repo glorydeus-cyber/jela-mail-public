@@ -37,6 +37,10 @@ BASE_URL = f"http://{HUB_HOST}:{HUB_PORT}"
 # ── estado (mismo en ambas máquinas; keys.json ya existe en la Mac) ──────────
 STATE_DIR  = _expand(_get("state_dir", "~/.jela-state"))
 DB_PATH    = _expand(_get("db_path",    os.path.join(STATE_DIR, "jela-mail.db")))
+# EL ARCHIVO vive en su PROPIO fichero (Jose 2026-09-22). No es una marca dentro
+# del buzon: el correo viejo se MUEVE aqui y sale de jela-mail.db. Asi el buzon no
+# puede ensenarlo ni por descuido — no es que no deba, es que ya no lo tiene.
+ARCHIVO_DB = _expand(_get("archivo_db", os.path.join(STATE_DIR, "jela-mail-archivo.db")))
 KEYS_FILE  = _expand(_get("keys_file",  os.path.join(STATE_DIR, "keys.json")))
 TOKEN_FILE = _expand(_get("token_file", os.path.join(STATE_DIR, "hub-token")))
 

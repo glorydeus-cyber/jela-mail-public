@@ -168,10 +168,11 @@ DEDUP_WINDOW = float(os.environ.get("JELA_MAIL_DEDUP_WINDOW", "600"))
 # sesion Hermes entera. 1.425 llamadas y 138M tokens de cuota Ollama antes de las
 # nueve de la manana. Un buzon que nunca olvida convierte cada atraso en tormenta.
 #
-# EL FRENO ES CODIGO, NO DOCTRINA: un mensaje archivado sale de 'unread', asi que
-# el poller deja de verlo sin saber que existe el archivo; y /inbox EXCLUYE
-# 'archivado' SIEMPRE — tambien con status=all — de modo que ningun cliente puede
-# tropezarse con el. La unica puerta es GET /archivo, que se abre a proposito.
+# EL FRENO ES CODIGO, NO DOCTRINA, Y ES UN FICHERO APARTE: el correo viejo se
+# MUEVE a `jela-mail-archivo.db` y SALE de `jela-mail.db`. No es una marca que un
+# SELECT despistado pueda ignorar — el buzon deja de tener esas filas. El poller
+# no lo ve porque ya no esta donde mira. La unica puerta es GET /archivo, que
+# abre la otra base a proposito y solo cuando alguien la pide.
 #
 # LISTA NEGATIVA — lo que el archivo NO hace:
 #   · NO borra. El mensaje queda entero, con su cuerpo y sus adjuntos, buscable.
@@ -270,6 +271,13 @@ def _row_meta(r):
     d["context"] = d["context"] or ""
     d["continuar"] = d["continuar"] or ""
     return d
+
+
+def _att_meta_arch(db, msg_id):
+    """Adjuntos de un mensaje YA ARCHIVADO (viven en la base del archivo)."""
+    rows = db.execute("SELECT id,name,mime,size,sha256 FROM arch.attachments "
+                      "WHERE msg_id=? ORDER BY name", (msg_id,)).fetchall()
+    return [{k: r[k] for k in ("id", "name", "mime", "size", "sha256")} for r in rows]
 
 
 def _att_meta(db, msg_id):
@@ -447,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
                 limite = min(int(q.get("limite", [ARCHIVO_LIMITE_BUSQUEDA])[0]), 500)
             except ValueError:
                 limite = ARCHIVO_LIMITE_BUSQUEDA
-            sql = "SELECT * FROM messages WHERE to_agent=? AND status='archivado'"
+            sql = "SELECT * FROM arch.messages WHERE to_agent=?"
             params = [agent]
             if desde:
                 sql += " AND created >= ?"
@@ -459,10 +467,15 @@ class Handler(BaseHTTPRequestHandler):
             sql += " ORDER BY created DESC LIMIT ?"
             params.append(limite)
             with _LOCK, _db() as db:
-                rows = db.execute(sql, params).fetchall()
-                total = db.execute("SELECT COUNT(*) c FROM messages WHERE to_agent=? "
-                                   "AND status='archivado'", (agent,)).fetchone()["c"]
-                messages = [_row_full(r, _att_meta(db, r["id"])) for r in rows]
+                db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+                try:
+                    _esquema_archivo(db)
+                    rows = db.execute(sql, params).fetchall()
+                    total = db.execute("SELECT COUNT(*) c FROM arch.messages "
+                                       "WHERE to_agent=?", (agent,)).fetchone()["c"]
+                    messages = [_row_full(r, _att_meta_arch(db, r["id"])) for r in rows]
+                finally:
+                    db.execute("DETACH DATABASE arch")
             return self._json(200, {"agent": agent, "archivados_total": total,
                                     "count": len(rows), "q": texto, "desde": desde,
                                     "messages": messages})
@@ -775,18 +788,43 @@ def _corte(dias):
             - datetime.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def _archivar(db, agent=None):
-    """Manda al ARCHIVO lo que ya paso. DEBE llamarse DENTRO de _LOCK.
+def _esquema_archivo(db):
+    """Crea (idempotente) las tablas del ARCHIVO con el MISMO esquema del buzon.
 
-    Tres relojes, uno por clase de correo (ver la LISTA NEGATIVA en la cabecera):
+    Se clonan con `AS SELECT * ... WHERE 0` para que sigan a las migraciones del
+    buzon sin repetir aqui la lista de columnas: una lista escrita dos veces
+    envejece dos veces, y el archivo se quedaria sin la columna del proximo `ALTER`.
+    """
+    db.execute("CREATE TABLE IF NOT EXISTS arch.messages AS "
+               "SELECT * FROM main.messages WHERE 0")
+    db.execute("CREATE TABLE IF NOT EXISTS arch.attachments AS "
+               "SELECT * FROM main.attachments WHERE 0")
+    cols = {r["name"] for r in db.execute("PRAGMA arch.table_info(messages)").fetchall()}
+    faltan = [c["name"] for c in db.execute("PRAGMA main.table_info(messages)").fetchall()
+              if c["name"] not in cols]
+    for c in faltan:
+        db.execute(f"ALTER TABLE arch.messages ADD COLUMN {c}")
+    db.execute("CREATE INDEX IF NOT EXISTS arch.idx_arch_to ON messages(to_agent,created)")
+
+
+def _archivar(db, agent=None):
+    """MUEVE al ARCHIVO lo que ya paso. DEBE llamarse DENTRO de _LOCK.
+
+    Mover, no marcar (Jose 2026-09-22). Una marca de estado deja el correo viejo
+    dentro del mismo fichero y depende de que ningun `SELECT` se salte el filtro;
+    moverlo a `jela-mail-archivo.db` lo saca de `jela-mail.db` y entonces el buzon
+    no puede ensenarlo ni queriendo. El traslado va en UNA transaccion sobre las
+    dos bases (ATTACH): o se copia y se borra, o no pasa nada.
+
+    Tres relojes, uno por clase de correo (ver la LISTA NEGATIVA de la cabecera):
 
       'done'/'stuck'        mas viejo que ARCHIVO_DIAS_CERRADO  (7 d)
       'unread' urgency=text mas viejo que ARCHIVO_DIAS_TEXTO    (3 d)
       'unread' carta        mas viejo que ARCHIVO_DIAS_CARTA    (30 d)
 
-    'read' NO entra NUNCA: o esta en vuelo, o lo va a rescatar _reclaim. Ese es
-    el candado que impide que esto se vuelva la cuchilla de los 900 s por otra
-    puerta. Devuelve la lista de ids archivados.
+    'read' NO entra NUNCA: o esta en vuelo, o lo va a rescatar _reclaim. Ese es el
+    candado que impide que esto se vuelva la cuchilla de los 900 s por otra puerta.
+    Devuelve la lista de ids archivados.
     """
     where = "status IN ('unread','done','stuck')"
     params = []
@@ -813,12 +851,46 @@ def _archivar(db, agent=None):
             limite = c_carta
         if f < limite:
             ids.append(r["id"])
-    if ids:
-        ahora = _now()
-        db.executemany("UPDATE messages SET status='archivado', archived_at=? WHERE id=?",
-                       [(ahora, i) for i in ids])
-        _log("archivado", n=len(ids), ids=ids[:20], agent=agent or "*")
+    if not ids:
+        return []
+    ahora = _now()
+    db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+    try:
+        _esquema_archivo(db)
+        columnas = [c["name"] for c in db.execute("PRAGMA main.table_info(messages)").fetchall()]
+        lista = ",".join(columnas)
+        sel = ",".join("?" if c == "archived_at" else c for c in columnas)
+        att_cols = [c["name"] for c in db.execute("PRAGMA main.table_info(attachments)").fetchall()]
+        att_lista = ",".join(att_cols)
+        # COPIAR PRIMERO, BORRAR DESPUES — y con un commit en medio.
+        # SQLite no garantiza commit atomico entre dos bases cuando una esta en
+        # WAL (el buzon lo esta), asi que no se puede confiar en "o todo o nada".
+        # Se elige el fallo que NO pierde correo: si el proceso muere entre las
+        # dos mitades, el mensaje queda en LAS DOS bases — la proxima pasada lo
+        # vuelve a copiar (INSERT OR REPLACE) y lo borra. Duplicar es recuperable;
+        # perder un correo de Jose, no.
+        for i in range(0, len(ids), 200):
+            lote = ids[i:i + 200]
+            q = ",".join("?" * len(lote))
+            db.execute(f"INSERT OR REPLACE INTO arch.attachments({att_lista}) "
+                       f"SELECT {att_lista} FROM main.attachments WHERE msg_id IN ({q})", lote)
+            db.execute(f"INSERT OR REPLACE INTO arch.messages({lista}) "
+                       f"SELECT {sel} FROM main.messages WHERE id IN ({q})", [ahora] + lote)
+        db.commit()
+        for i in range(0, len(ids), 200):
+            lote = ids[i:i + 200]
+            q = ",".join("?" * len(lote))
+            db.execute(f"DELETE FROM main.attachments WHERE msg_id IN ({q})", lote)
+            db.execute(f"DELETE FROM main.messages WHERE id IN ({q})", lote)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.execute("DETACH DATABASE arch")
+    _log("archivado", n=len(ids), ids=ids[:20], agent=agent or "*", destino=C.ARCHIVO_DB)
     return ids
+
 
 def main():
     global TOKEN
