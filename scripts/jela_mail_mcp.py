@@ -28,6 +28,14 @@ from fastmcp import FastMCP  # noqa: E402
 
 Mailbox = Literal["lumina", "aurelius", "leo", "vulcanus", "claude-code",
                   "jose", "ignis", "copiloto", "cocuyo", "gilgamesh"]
+# REMITENTE ≠ BUZÓN (2.12.2, revisión 2026-09-22). El hub exime a `jose` del gate de
+# continuación y del tope por pareja (un humano no hace eco), y la Mac guarda en un solo
+# keys.json las llaves de todos: un agente que firmara como `jose` saltaba los dos frenos
+# con sig_status=ok. Un agente escribe como él mismo; Jose no usa esta tool.
+# LISTA NEGATIVA: no cambia quién puede RECIBIR ni leer buzones (eso sigue siendo Mailbox),
+# ni el CLI de Jose (`jela_mail_client.py send --from jose`).
+Remitente = Literal["lumina", "aurelius", "leo", "vulcanus", "claude-code",
+                    "ignis", "copiloto", "cocuyo", "gilgamesh"]
 MessageType = Literal["review-request", "review-verdict", "consult", "handoff",
                       "question", "actionable", "instructional", "fyi", "store"]
 InboxStatus = Literal["unread", "all"]
@@ -80,7 +88,7 @@ def jela_mail_health() -> dict:
 
 
 @mcp.tool()
-def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
+def jela_mail_send(sender: Remitente, to: Mailbox, subject: str, body: str,
                    urgency: Urgency = "text", type: MessageType = "fyi",
                    refs: list[str] | None = None,
                    attachments: list[str] | None = None,
@@ -134,7 +142,7 @@ def jela_mail_send(sender: Mailbox, to: Mailbox, subject: str, body: str,
 
 
 @mcp.tool()
-def jela_mail_reply(original_id: str, sender: Mailbox, subject: str, body: str,
+def jela_mail_reply(original_id: str, sender: Remitente, subject: str, body: str,
                     urgency: Urgency = "text", type: MessageType = "fyi",
                     refs: list[str] | None = None,
                     attachments: list[str] | None = None,

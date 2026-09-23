@@ -23,6 +23,9 @@ Rutas:
                                        exige motivo de sustancia (422 si falta o es
                                        acuse); >techo (9 + 9 por aprobación de Jose)
                                        = 422 SIEMPRE (pedir OK a Jose por Telegram)
+                                       tope por pareja (2.12.2): 429 si from ya mando
+                                       JELA_MAIL_TOPE_PAREJA_HORA (20) correos a `to`
+                                       en la ultima hora (jose y hub exentos)
   POST /aprobar {id,aprobado_por:'jose',nota} → registra el OK de Jose: el hilo de ese
                                        mensaje gana 9 rondas más (cada una con motivo)
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
@@ -48,7 +51,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.12.1"
+VERSION = "2.12.2"
 
 
 def _sha_fuentes():
@@ -93,6 +96,18 @@ FUENTES = _sha_fuentes()
 # aprobación por hilo y el techo sube GATE_RONDAS_POR_APROBACION saltos —
 # cada ronda de la extensión sigue exigiendo su motivo firmado. Registrar
 # una aprobación sin el OK real de Jose es falsificación y queda en el log.
+# ── tope por PAREJA y hora (revision 2026-09-22, v2.12.2) ────────────────────
+# El gate de continuacion cuenta PROFUNDIDAD por los marcadores `jela-in-reply-to` que
+# pone el CLIENTE: un agente que contesta con `send` en vez de `reply` abre hilo nuevo con
+# 0 saltos, y un mismo correo contestado por varios agentes se ramifica y cada rama tiene
+# su techo. Este tope no depende de refs ni de la buena fe de nadie: cuenta los envios
+# ACEPTADOS de A a B en la ultima hora, en el hub. Medido para no morder el trabajo real:
+# el pico honrado del 22-sep fue ignis->vulcanus, 7 correos en una hora; el eco de agosto,
+# ~700 en una noche (>60/h).
+# LISTA NEGATIVA: no cuenta a jose ni al hub (un humano y el dead-letter no hacen eco); no
+# cuenta un reenvio que el dedup devuelve como {dup:true}; no mira asunto ni cuerpo; no
+# sustituye al gate de continuacion, se suma a el.
+GATE_TOPE_PAREJA_HORA = int(os.environ.get("JELA_MAIL_TOPE_PAREJA_HORA", "20"))
 GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "5"))
 GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
 GATE_RONDAS_POR_APROBACION = int(os.environ.get("JELA_MAIL_GATE_RONDAS_POR_APROBACION", "9"))
@@ -286,6 +301,14 @@ def _db():
         created  TEXT
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_aprob_root ON gate_aprobaciones(root)")
+    # ── libro del tope por pareja (v2.12.2). Vive en el BUZON a proposito: el archivo se
+    # lleva los mensajes en minutos, y un tope que contara mensajes veria siempre cero. ──
+    conn.execute("""CREATE TABLE IF NOT EXISTS pareja_envios(
+        frm      TEXT NOT NULL,
+        to_agent TEXT NOT NULL,
+        ts       REAL NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pareja ON pareja_envios(frm,to_agent,ts)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_to_status ON messages(to_agent,status)")
     conn.execute("""CREATE TABLE IF NOT EXISTS attachments(
         id       TEXT PRIMARY KEY,
@@ -396,9 +419,11 @@ def _reclaim(db, agent=None):
                                  (nid,)).fetchone():
                     n += 1
                     nid = f"{base}-{n}"
+                # urgency 'carta' (v2.12.2): sin ella la columna ponia 'text' y cada aviso
+                # de atasco despertaba a Vulcanus con una sesion entera; lo lee en su Fase 0.
                 db.execute("INSERT OR IGNORE INTO messages(id,from_agent,to_agent,mtype,subject,"
-                           "body,refs,sig,sig_status,created,status) "
-                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread')",
+                           "body,refs,sig,sig_status,created,status,urgency) "
+                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread', 'carta')",
                            (nid, "hub", "vulcanus", "system",
                             f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
                             f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
@@ -735,6 +760,31 @@ class Handler(BaseHTTPRequestHandler):
                                             "attachments": len(atts),
                                             "urgency": prev["urgency"] or "carta",
                                             "dup": True})
+                # TOPE POR PAREJA: despues del dedup (un reenvio identico no cuenta ni se
+                # frena) y antes de guardar nada.
+                ahora_ts = time.time()
+                if frm not in ("jose", "hub") and GATE_TOPE_PAREJA_HORA > 0:
+                    en_la_hora = db.execute(
+                        "SELECT COUNT(*) c FROM pareja_envios WHERE frm=? AND to_agent=? AND ts>?",
+                        (frm, to, ahora_ts - 3600)).fetchone()["c"]
+                    if en_la_hora >= GATE_TOPE_PAREJA_HORA:
+                        _log("tope_pareja", frm=frm, to=to, en_la_hora=en_la_hora,
+                             tope=GATE_TOPE_PAREJA_HORA, rechazo=True)
+                        return self._json(429, {"error": (
+                            f"[TOPE POR PAREJA jela-mail] Tu mensaje NO se envio. {frm} ya "
+                            f"mando {en_la_hora} correos a {to} en la ultima hora (tope "
+                            f"{GATE_TOPE_PAREJA_HORA}). Existe porque dos agentes "
+                            "contestandose solos queman la cuota de toda la casa, y este "
+                            "tope no depende de reply ni de refs. TIENES DOS SALIDAS, LAS "
+                            "DOS CORRECTAS: (a) si es trabajo real y urgente, junta lo que "
+                            "falta en UN solo correo mas tarde o avisa a Jose por Telegram; "
+                            "(b) si no queda nada que hacer, PARA AQUI: el silencio cierra el "
+                            "hilo y nadie espera un acuse."),
+                            "gate": "tope_pareja", "en_la_hora": en_la_hora,
+                            "tope": GATE_TOPE_PAREJA_HORA})
+                    db.execute("INSERT INTO pareja_envios(frm,to_agent,ts) VALUES(?,?,?)",
+                               (frm, to, ahora_ts))
+                    db.execute("DELETE FROM pareja_envios WHERE ts<?", (ahora_ts - 86400,))
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
                            "body,refs,sig,sig_status,created,status,dedup,urgency,context,"
                            "continuar) VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?,?)",
@@ -1070,8 +1120,11 @@ def _tope_buzon(db, agent):
     """
     if ARCHIVO_TOPE_BUZON <= 0:
         return []
+    # `created` tiene resolucion de SEGUNDO: con dos correos en el mismo segundo el orden
+    # quedaba al azar y el tope podia desalojar al MAS NUEVO (cazado por la suite de 2.12.2).
+    # El id empieza por la hora con microsegundos: desempata sin ambiguedad.
     filas = db.execute("SELECT id FROM messages WHERE to_agent=? AND status='unread' "
-                       "ORDER BY created DESC", (agent,)).fetchall()
+                       "ORDER BY created DESC, id DESC", (agent,)).fetchall()
     if len(filas) <= ARCHIVO_TOPE_BUZON:
         return []
     sobran = [r["id"] for r in filas[ARCHIVO_TOPE_BUZON:]]

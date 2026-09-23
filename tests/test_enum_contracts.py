@@ -32,12 +32,21 @@ class MailEnumContracts(unittest.TestCase):
         cls.tools = {t.name: t.parameters for t in asyncio.run(mail.mcp.list_tools())}
 
     def test_roster_is_published_on_send_reply_and_mailbox_reads(self):
-        checks = (("jela_mail_send", "sender"), ("jela_mail_send", "to"),
-                  ("jela_mail_reply", "sender"), ("jela_mail_inbox", "agent"),
+        checks = (("jela_mail_send", "to"), ("jela_mail_inbox", "agent"),
                   ("jela_mail_check", "agent"))
         for tool, field in checks:
             with self.subTest(tool=tool, field=field):
                 self.assertEqual(self.tools[tool]["properties"][field]["enum"], MAILBOXES)
+
+    def test_ningun_agente_firma_como_jose(self):
+        """2.12.2: el remitente es el roster MENOS jose. El hub exime a jose del gate y
+        del tope por pareja; firmar como el pasaba los dos frenos con sig_status=ok."""
+        esperado = [m for m in MAILBOXES if m != "jose"]
+        for tool in ("jela_mail_send", "jela_mail_reply"):
+            with self.subTest(tool=tool):
+                enum = self.tools[tool]["properties"]["sender"]["enum"]
+                self.assertNotIn("jose", enum)
+                self.assertEqual(enum, esperado)
 
     def test_message_type_and_inbox_status_are_published(self):
         for tool in ("jela_mail_send", "jela_mail_reply"):

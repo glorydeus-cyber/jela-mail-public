@@ -17,8 +17,22 @@ Diseño:
 
 El agente despierto hace el PULL (marca 'read'), así el unread baja y el poller
 deja de dispararse solo. El correo es DATO, no orden (el prompt lo recuerda).
+
+UN SOLO LECTOR (2.12.2, revisión 2026-09-22). El adaptador de gateway de cada agente
+ya lee su buzón y lo entrega en su sesión-pareja; si además despierta el poller, el
+mismo correo se trabaja dos veces (pareja + sesión `-z` nueva). El adaptador deja un
+latido en ~/.jela-state/jela-mail-adaptador/<agente>.json en cada pasada: con latido
+fresco el poller NO despierta a ese agente y solo hace lo que el adaptador no sabe
+(entregar un reply con ruta firmada de Telegram). Sin latido (gateway caído) vuelve
+a ser el respaldo. Y un mismo correo no despierta más de WAKE_MAX_INTENTOS veces.
 """
-import os, sys, json, time, shutil, subprocess, argparse
+import builtins, os, sys, json, time, shutil, subprocess, argparse
+
+
+def print(*args, **kwargs):  # noqa: A001
+    """Cada línea del log con fecha y hora (2026-09-22): el log tenía 239.000 líneas sin
+    una sola fecha y no se podía saber cuándo pasó nada."""
+    builtins.print(time.strftime("%Y-%m-%d %H:%M:%S"), *args, **kwargs)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jela_mail_config as C
@@ -42,6 +56,11 @@ INTERVAL = int(os.environ.get("JELA_MAIL_POLL_INTERVAL", "60"))    # seg entre p
 WAKE_TIMEOUT = int(os.environ.get("JELA_MAIL_WAKE_TIMEOUT", "900"))  # seg max por despertar (tareas largas: Vulcanus diagnostica)
 STATE = os.path.join(C.STATE_DIR, "poller-state.json")
 WAKES_DIR = os.path.join(C.STATE_DIR, "wakes")
+# latido del adaptador de gateway (lo escribe ~/.hermes/plugins/jela-mail/adapter.py `_latir`)
+LATIDO_DIR = os.environ.get("JELA_MAIL_LATIDO_DIR") or os.path.join(C.STATE_DIR, "jela-mail-adaptador")
+LATIDO_MAX = int(os.environ.get("JELA_MAIL_LATIDO_MAX", "180"))      # seg: 3 pasadas del adaptador
+WAKE_MAX_INTENTOS = int(os.environ.get("JELA_MAIL_WAKE_MAX_INTENTOS", "2"))
+LOG_MAX = int(os.environ.get("JELA_MAIL_POLLER_LOG_MAX", str(5 * 1024 * 1024)))
 
 
 def _despertar_suelto(cmd, agent, env):
@@ -75,9 +94,46 @@ def _load_state():
 
 
 def _save_state(s):
-    os.makedirs(C.STATE_DIR, exist_ok=True)
-    with open(STATE, "w") as f:
+    # atómico: jela-wake lee y escribe este mismo fichero a la vez
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(s, f, indent=2)
+    os.replace(tmp, STATE)
+
+
+def _actualizar_estado(fn):
+    """Relee el estado, aplica fn(estado) y lo guarda. TODA escritura pasa por aquí.
+
+    Antes poll_once tomaba una foto del estado al empezar y la guardaba al final, y esa
+    foto pisaba lo que escribían las funciones de dentro en la misma pasada (medido
+    2026-09-22): origin_fail y origin_sin_destino no persistían nunca, el reintento
+    diferido de 300 s no existía y el aviso «quiet» se repetía cada 15 s."""
+    s = _load_state()
+    fn(s)
+    _save_state(s)
+    return s
+
+
+def _adaptador_vivo(agent):
+    """True si el adaptador de gateway de `agent` latió hace menos de LATIDO_MAX s."""
+    try:
+        with open(os.path.join(LATIDO_DIR, f"{agent}.json")) as f:
+            d = json.load(f)
+        return (time.time() - float(d.get("ts", 0))) < LATIDO_MAX
+    except Exception:
+        return False
+
+
+def _rotar_log():
+    """poller.log crecía sin tope (17 MB el 2026-09-22). launchd lo reabre en cada pasada,
+    así que renombrarlo basta: esta pasada escribe en .1 y la siguiente en uno nuevo."""
+    ruta = os.path.join(C.STATE_DIR, "poller.log")
+    try:
+        if os.path.getsize(ruta) > LOG_MAX:
+            os.replace(ruta, ruta + ".1")
+    except OSError:
+        pass
 
 
 def _wake_cmd(agent, n, ids=None):
@@ -123,10 +179,14 @@ def _wake_origin_agent(route, message, dry=False):
     despierta si la ruta es válida y firmada (consistente con el auto-routing:
     sin ruta válida no hay originario confiable).
 
-    Guardas heredadas de jela-wake (sin duplicar lógica):
-      • cooldown compartido (poller-state.json) → no re-despierta en tormenta;
-      • MAX_DEPTH (JELA_WAKE_DEPTH) → corta cadenas A→B→A→B;
-      • MAX_PER_WINDOW → anti-costo.
+    Guardas (corregido 2026-09-22; antes este texto prometía frenos que no actuaban):
+      • cooldown compartido (poller-state.json): se CONSULTA aquí antes de despertar.
+        Hasta 2.12.1 solo se estampaba, y con JELA_WAKE_FORCE=1 jela-wake tampoco lo
+        miraba: el originario se despertaba en cada reply;
+      • MAX_PER_WINDOW de jela-wake → anti-costo global;
+      • MAX_DEPTH de jela-wake NO corta bucles por correo: la profundidad viaja por
+        variable de entorno y cada pasada del poller arranca en 0. El freno de bucles
+        es el hub (gate de continuación y tope por pareja).
     El prompt del wake es idéntico al del poller normal (el correo es DATO, no
     orden): el originario decide si actuar o no según su rol y triage.
     """
@@ -177,13 +237,15 @@ def _wake_origin_agent(route, message, dry=False):
     if dry:
         print(f"🔔 [dry-run] origin-wake {origin} ← reply {mid} de {reply_agent} → {cmd[0]} ...")
         return cmd
-    # FORCE: el POLLER es el dueño del cooldown; jela-wake ya estampa poller-state
-    # en el bloque 2.5 (instalado), así que solo marcamos estado ANTES por si el
-    # jela-wake instalado es viejo. La marca impide doble-despertar del originario
-    # en la misma pasada y lo deja en cooldown como cualquier otro despertar.
-    state = _load_state()
-    state[origin] = time.time()
-    _save_state(state)
+    ahora = time.time()
+    if ahora - float(_load_state().get(origin, 0) or 0) < COOLDOWN:
+        print(f"⏳ origin-wake {origin} en cooldown: el reply {mid} ya está entregado en su "
+              f"chat; lo verá en su próxima sesión")
+        return None
+    # FORCE: el POLLER es el dueño del cooldown (lo acaba de consultar y lo estampa aquí);
+    # la marca impide doble-despertar del originario y lo deja en cooldown como cualquier
+    # otro despertar.
+    _actualizar_estado(lambda s: s.__setitem__(origin, ahora))
     try:
         _despertar_suelto(cmd, origin, dict(os.environ, JELA_WAKE_FORCE="1"))
         if not dry:
@@ -257,19 +319,14 @@ def _deliver_origin_reply(agent, message, dry=False):
     try:
         fila = MC.origin_session(agent, origin["session_id"])
     except Exception as e:
-        state = _load_state()
-        state.setdefault("origin_fail", {})[mid] = time.time()
-        _save_state(state)
+        _actualizar_estado(lambda s: s.setdefault("origin_fail", {}).__setitem__(mid, time.time()))
         return {"success": False, "via": "origen", "session_id": origin["session_id"],
                 "error": f"state.db ilegible ({e}); queda unread, reintento en {ORIGIN_RETRY}s, sin wake"}
     if fila is None or not fila.get("alcanzable"):
         motivo = ("la fila no existe o no es interactiva" if fila is None else
                   f"cerrada por frontera explícita '{fila.get('end_reason')}'")
-        state = _load_state()
-        vistos = state.setdefault("origin_sin_destino", {})
-        quiet = mid in vistos
-        vistos[mid] = time.time()
-        _save_state(state)
+        quiet = mid in (_load_state().get("origin_sin_destino") or {})
+        _actualizar_estado(lambda s: s.setdefault("origin_sin_destino", {}).__setitem__(mid, time.time()))
         return {"success": False, "via": "origen", "session_id": origin["session_id"], "quiet": quiet,
                 "error": f"sesión {origin['session_id']} de {agent}: {motivo}; queda UNREAD para la "
                          f"próxima sesión viva (jela_mail_inbox), sin wake CLI en su nombre"}
@@ -281,8 +338,7 @@ def _deliver_origin_reply(agent, message, dry=False):
               f"({live['source']}); no despierto CLI")
         return {"success": True, "dry_run": True, "via": "origen",
                 "session_id": live["session_id"]}
-    state = _load_state()
-    last_try = float((state.get("origin_fail") or {}).get(mid, 0) or 0)
+    last_try = float((_load_state().get("origin_fail") or {}).get(mid, 0) or 0)
     if time.time() - last_try < ORIGIN_RETRY:
         return {"success": False, "via": "origen", "session_id": live["session_id"],
                 "error": f"espejo falló hace <{ORIGIN_RETRY}s; reintento diferido", "quiet": True}
@@ -301,8 +357,7 @@ def _deliver_origin_reply(agent, message, dry=False):
     if result.get("success"):
         MC.read(mid)  # ACK: ya está en la sesión viva; nadie lo procesa dos veces
     else:
-        state.setdefault("origin_fail", {})[mid] = time.time()
-        _save_state(state)
+        _actualizar_estado(lambda s: s.setdefault("origin_fail", {}).__setitem__(mid, time.time()))
     return result
 
 
@@ -352,17 +407,35 @@ def _deliver_routed_reply(agent, message, dry=False):
         return {"success": False, "error": f"route-deliver: {type(e).__name__}: {e}"}
 
 
+def _avisar_si_cambia(clave, agent, valor, texto):
+    """Imprime `texto` solo cuando `valor` cambia respecto a la pasada anterior: el log
+    repetía la misma línea cada 15 s (p.ej. «13 cartas» de gilgamesh, toda la noche)."""
+    previo = (_load_state().get(clave) or {}).get(agent)
+    if previo != valor:
+        _actualizar_estado(lambda s: s.setdefault(clave, {}).__setitem__(agent, valor))
+        if texto:
+            print(texto)
+
+
 def poll_once(dry=False, verbose=True):
-    state = _load_state()
     now = time.time()
     fired = 0
     for agent in POLL_AGENTS:
         r = MC.inbox(agent, "unread", full=True)
         if "error" in r:
             if verbose:
-                print(f"⚠️  {agent}: hub no responde ({r['error']})")
-            continue
-        messages = list(r.get("messages", []))
+                print(f"⚠️  hub no responde ({r['error']}) — pasada abortada")
+            break  # si el hub no contesta a uno, no contesta a ninguno: una línea, no cinco
+        messages = [m for m in r.get("messages", []) if isinstance(m, dict)]
+        # UN SOLO LECTOR: con el adaptador de gateway vivo, aquí solo queda lo que él no
+        # sabe hacer — entregar un reply con ruta firmada de Telegram.
+        vivo = _adaptador_vivo(agent)
+        if not dry:
+            _avisar_si_cambia("lector", agent, "adaptador" if vivo else "poller",
+                              f"👂 {agent}: lee el "
+                              f"{'adaptador del gateway (el poller no lo despierta)' if vivo else 'poller (sin latido del adaptador)'}")
+        if vivo:
+            messages = [m for m in messages if _route_ref(m)]
         n = len(messages)
         if n <= 0:
             continue
@@ -391,13 +464,27 @@ def poll_once(dry=False, verbose=True):
         # ── Filtro por urgency: solo 'text' despierta al agente ──
         cartas = [m for m in remaining if (m.get("urgency") or "carta").strip().lower() != "text"]
         textos = [m for m in remaining if (m.get("urgency") or "carta").strip().lower() == "text"]
-        if cartas and verbose:
-            print(f"📬 {agent}: {len(cartas)} carta(s) — no despierto, esperan Fase 0")
+        if verbose and not dry:
+            _avisar_si_cambia("cartas_vistas", agent, len(cartas),
+                              f"📬 {agent}: {len(cartas)} carta(s) — no despierto, esperan Fase 0"
+                              if cartas else "")
+        if not textos:
+            continue
+        # TOPE DE INTENTOS POR CORREO: si dos despertares no lo consumieron, un tercero no lo
+        # hará (sesión que falla al arrancar, 429, agente que solo lo mira). Se deja de
+        # despertar por él; lo lee la próxima sesión viva o sale al archivo por su reloj.
+        intentos = _load_state().get("wake_intentos") or {}
+        agotados = [m.get("id", "") for m in textos if intentos.get(m.get("id", ""), 0) >= WAKE_MAX_INTENTOS]
+        textos = [m for m in textos if intentos.get(m.get("id", ""), 0) < WAKE_MAX_INTENTOS]
+        if agotados and not dry:
+            _avisar_si_cambia("wake_agotados", agent, sorted(agotados),
+                              f"🛑 {agent}: {len(agotados)} correo(s) ya despertaron {WAKE_MAX_INTENTOS} "
+                              f"veces sin consumirse — no despierto más por ellos: {agotados[:3]}")
         if not textos:
             continue
         n = len(textos)
         ids = [m.get("id", "") for m in textos]
-        last = state.get(agent, 0)
+        last = float(_load_state().get(agent, 0) or 0)
         if now - last < COOLDOWN:
             if verbose:
                 print(f"⏳ {agent}: {n} sin leer pero en cooldown ({int(COOLDOWN-(now-last))}s) — no despierto")
@@ -408,10 +495,17 @@ def poll_once(dry=False, verbose=True):
             continue
         if verbose:
             print(f"🔔 {agent}: {n} sin leer → despierto  ids={ids}")
-        # Marca el cooldown ANTES de despertar: si el despertar tarda o falla,
-        # la próxima pasada respeta el cooldown y no genera tormenta de reintentos.
-        state[agent] = now
-        _save_state(state)
+
+        # Marca el cooldown y el intento ANTES de despertar: si el despertar tarda o
+        # falla, la próxima pasada respeta ambos y no genera tormenta de reintentos.
+        def _marcar(s, agent=agent, ids=ids):
+            s[agent] = now
+            cuenta = s.setdefault("wake_intentos", {})
+            for i in ids:
+                cuenta[i] = cuenta.get(i, 0) + 1
+            if len(cuenta) > 500:  # los ids empiezan por la fecha: se quedan los 250 más nuevos
+                s["wake_intentos"] = dict(sorted(cuenta.items())[-250:])
+        _actualizar_estado(_marcar)
         try:
             # FORCE: el poller es el DUEÑO del cooldown (ya lo estampó arriba);
             # sin esto, jela-wake lee ese mismo stamp y se salta el despertar
@@ -421,8 +515,6 @@ def poll_once(dry=False, verbose=True):
             fired += 1
         except Exception as e:
             print(f"❌ {agent}: fallo al despertar — {e}")
-    if not dry:
-        _save_state(state)
     return fired
 
 
@@ -438,6 +530,7 @@ def main():
             poll_once(dry=a.dry_run)
             time.sleep(INTERVAL)
     else:
+        _rotar_log()
         poll_once(dry=a.dry_run)
 
 

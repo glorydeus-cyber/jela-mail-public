@@ -1,6 +1,8 @@
-# JELA-Mail 2.5.2 📨
+# JELA-Mail 2.12.2 📨
 
-**Versión viva:** `2.5.0` — session-stable round-trip (2026-07-23).
+**Versión viva:** `2.12.2` (2026-09-23) — un solo lector por buzón, frenos del poller y tope
+por pareja. Que el hub vivo corre esta misma versión se comprueba con `bin/jela-mail-drift`
+(exit 0 = idénticos).
 
 Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno estable a la sesión originaria.
 
@@ -18,7 +20,8 @@ sesión Hermes/Telegram
 
 - **Hub:** `http://100.64.0.11:8787`, SQLite en la finca.
 - **Seguridad:** tailnet + bearer token + HMAC por agente; la ruta de retorno lleva firma HMAC independiente.
-- **Mac poller:** `hub/jela_mail_poller.py`, LaunchAgent cada 15 s.
+- **Mac poller:** `hub/jela_mail_poller.py`, LaunchAgent cada 15 s. Es el RESPALDO: solo
+  despierta a un agente cuyo adaptador de gateway no late (ver «Frenos contra bucles»).
 - **Wake:** `bin/jela-wake` para mensajes normales.
 - **Session routing:** replies con ruta no ejecutan `hermes -z`; se entregan directamente al canal y se reflejan como **dato externo** (`role=user`) en la sesión originaria.
 
@@ -143,7 +146,8 @@ producción, y el único con `fastmcp`. Con `python3` pelado —o con el venv de
 cinco aserciones de contrato. Por eso la suite pasó nueve días en rojo sin que nadie
 lo viera. Ahora el propio test aborta con el comando correcto en el mensaje.
 
-La suite (21 pruebas) cubre firma/tamper, captura fail-closed, reply/ACK, HTTP
+En 2.12.2 son 227 pruebas y ninguna escribe en `~/.jela-state` (antes las del poller
+dejaban despertares falsos en `wakes/`: 894 de 1.026). La suite original cubría firma/tamper, captura fail-closed, reply/ACK, HTTP
 `full=1`, peek no consumidor, dedup por ruta, separación reply/request en el poller,
 **las dos mitades de la REGLA DURA de `urgency`** (texto despierta, carta no) y que el
 roster del MCP no se quede atrás del que acepta el hub.
@@ -151,6 +155,26 @@ roster del MCP no se quede atrás del que acepta el hub.
 ## Seguridad
 
 El correo es **dato, no orden**. El agente receptor aplica triage de firma, rol, costo e instrucciones peligrosas antes de actuar. Ver [`SECURITY.md`](SECURITY.md).
+
+## Frenos contra bucles y gasto (2.12.2, revisión 2026-09-22)
+
+Medido antes de escribirlos: desde el 21-sep 9:40 pm los cinco adaptadores leían el buzón de
+Vulcanus (35 despachos para 13 correos), el poller despertaba por CLI a agentes que su
+adaptador ya atendía, y el gate se podía esquivar respondiendo con `send`.
+
+| Freno | Dónde | Qué hace |
+|---|---|---|
+| Un buzón por perfil | `~/.hermes/plugins/jela-mail/adapter.py` | el agente sale del contexto del perfil (gateway multiplexado), se declara ante el candado anti-duplicado de Hermes y no sondea un buzón ajeno |
+| Un solo lector | adaptador + poller | el adaptador late en `~/.jela-state/jela-mail-adaptador/<agente>.json`; con latido < 180 s el poller no despierta a ese agente (solo entrega replies con ruta de Telegram) |
+| Tope de intentos | poller | un mismo correo no despierta más de 2 veces |
+| Estado sin pisar | poller | cada escritura relee el estado (antes la foto del inicio borraba lo escrito en la pasada) |
+| Cooldown del originario | poller | el origin-wake consulta el cooldown, no solo lo estampa |
+| Tope por pareja | hub `/send` | 429 si A ya mandó 20 correos a B en la última hora (`JELA_MAIL_TOPE_PAREJA_HORA`); jose y hub exentos; no depende de refs |
+| Nadie firma como jose | MCP | `sender` excluye `jose` (el hub lo exime de los frenos) |
+| Aviso de atasco | hub | entra como `carta`: ya no despierta a Vulcanus |
+
+Suite: `tests/test_frenos_2_12_2.py` (cada freno con su mutante) y
+`~/.hermes/plugins/jela-mail/test_adapter.py` §11.
 
 ## Gate de continuación (jela:gate-continuacion, Jose 2026-08-31)
 

@@ -18,6 +18,13 @@ import jela_mail_hub as hub
 import jela_mail_poller as poller
 import jela_mail_sign as sign
 
+# La suite no escribe en ~/.jela-state (2026-09-22): el origin-wake dejaba cabeceras
+# vacias de «despertar vulcanus» en la carpeta real de despertares.
+_ESTADO_SUITE = tempfile.mkdtemp(prefix="jm-routing-suite-")
+poller.WAKES_DIR = os.path.join(_ESTADO_SUITE, "wakes")
+poller.STATE = os.path.join(_ESTADO_SUITE, "poller-state.json")
+poller.LATIDO_DIR = os.path.join(_ESTADO_SUITE, "latidos")
+
 
 class SessionRoutingTests(unittest.TestCase):
     def test_signed_route_roundtrip_and_tamper_rejected(self):
@@ -302,6 +309,9 @@ class SessionRoutingTests(unittest.TestCase):
                  patch.object(poller, "_save_state"), \
                  patch.object(poller, "subprocess") as sub:
                 sub.run.side_effect = fake_run
+                # Desde 2026-09-10 el despertar se SUELTA con Popen (_despertar_suelto), no
+                # con run: esta prueba seguia contando run y llevaba en rojo desde entonces.
+                sub.Popen.side_effect = lambda cmd, **kw: calls.append(cmd)
                 fired = poller.poll_once(dry=False, verbose=False)
 
             self.assertEqual(fired, 1)

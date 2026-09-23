@@ -31,6 +31,17 @@ sys.path.insert(0, str(ROOT / "hub"))
 import jela_mail_client as client  # noqa: E402
 import jela_mail_poller as poller  # noqa: E402
 
+# LA SUITE NO ESCRIBE EN EL ESTADO REAL (2026-09-22). Estos casos llaman poll_once con
+# `subprocess` parcheado pero `_despertar_suelto` escribia su cabecera en
+# ~/.jela-state/wakes/ de verdad: la fila del Canon corre esta suite, y cada canon-verify
+# dejaba tres «despertares de aurelius» vacios. Medido: 894 de 1.026 registros eran
+# esto, y el «82 despertares de aurelius» del 22-sep salio de ahi (3 eran reales).
+_ESTADO_SUITE = tempfile.mkdtemp(prefix="jm-poller-suite-")
+_WAKES_REAL = poller.WAKES_DIR
+poller.WAKES_DIR = os.path.join(_ESTADO_SUITE, "wakes")
+poller.STATE = os.path.join(_ESTADO_SUITE, "poller-state.json")
+poller.LATIDO_DIR = os.path.join(_ESTADO_SUITE, "latidos")
+
 HERMES_PY = Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python"
 HERMES_SRC = Path.home() / ".hermes" / "hermes-agent"
 
