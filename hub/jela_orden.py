@@ -59,10 +59,12 @@ from datetime import datetime, timezone
 
 MENSAJE_ORDEN = (
     "Falta la prueba de la orden de Jose (orden_ref), o la que diste no se sostiene. La orden "
-    "de Jose viaja con su evidencia y este código la COMPRUEBA: (a) telegram:<id> — el "
-    "platform_message_id de SU mensaje de Telegram (fila role=user de una sesión telegram con "
-    "su user_id, de las últimas 24 h); (b) session:<id> — la sesión donde la dijo: Claude Code "
-    "de primer nivel con su mensaje tecleado, o Hermes por Telegram con su user_id; (c) "
+    "de Jose viaja con su evidencia y este código la COMPRUEBA: (a) session:<id> — la sesión "
+    "donde la dijo: si eres el agente que habla con Jose por Telegram, es TU sesión "
+    "(session:$HERMES_SESSION_ID; vale si es de Telegram con su user_id y él escribió en las "
+    "últimas 24 h), o una sesión de Claude Code de primer nivel donde él tecleó; (b) "
+    "telegram:<id> — el platform_message_id de SU mensaje (el modelo no lo ve: Hermes lo quita "
+    "del contexto; sirve si lo cita Jose o un humano); (c) "
     "mail:<id> — un correo from jose con la firma de SU llave. Una sesión de agente (jela-mail, "
     "cron, kanban, subagent, oneshot, api_server, acp) no es orden. No reintentes con otra ref "
     "inventada: pídele la orden a Jose por Telegram y cita el id de ESE mensaje.")

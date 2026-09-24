@@ -183,9 +183,10 @@ def jela_mail_aprobar_hilo(message_id: str, nota: str, orden_ref: str = "") -> d
     solo lo transcribes. `nota` (≥15 chars, obligatoria): cuándo/dónde dio Jose el OK y
     qué pendiente justifica seguir.
     `orden_ref` (OBLIGATORIA desde jela-mail 2.13.0): la PRUEBA de su OK —
-    'telegram:<platform_message_id de SU mensaje>' (lo normal), 'session:<id>' (una sesión
-    de Claude Code donde él tecleó, o su sesión de Telegram) o 'mail:<id>' (un correo suyo
-    firmado). La tool la VERIFICA en la Mac (tiene que ser de Jose, de las últimas 24 h, con
+    'session:<id>' (lo normal: si hablas con Jose por Telegram, es TU sesión, el valor de
+    $HERMES_SESSION_ID; o una sesión de Claude Code donde él tecleó), 'telegram:<id>' (el
+    platform_message_id de su mensaje; tú no lo ves, Hermes lo quita del contexto) o
+    'mail:<id>' (un correo suyo firmado). La tool la VERIFICA en la Mac (tiene que ser de Jose, de las últimas 24 h, con
     fuerza alta), y solo entonces firma la aprobación con la llave de Jose y deja rastro en
     ~/.jela-state/jela-mail/uso-llave-jose.jsonl (quién la usó y para qué). Una sesión de
     agente (jela-mail, cron, kanban, subagent, oneshot…) NO es prueba. Sin orden_ref válida
