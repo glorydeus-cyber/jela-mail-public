@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""jela-llave-jose — migración de la llave de Jose (puerta 1, auditoría 2026-09-23).
+
+QUÉ HACE (idempotente; cada paso se salta si ya está hecho):
+  --generar         en la Mac: crea ~/.jela-state/keys-jose.json (privada, 0600) y
+                    keys-jose.pub.json (pública, 0644) si no existen; quita la entrada `jose`
+                    de ~/.jela-state/keys.json con respaldo keys.json.bak-<fecha>-llave-jose.
+  --desplegar-finca copia la PÚBLICA al hub (scp → finca:.jela-state/keys-jose.pub.json) y
+                    quita `jose` del keys.json de la finca con respaldo, escribiendo con Python
+                    de Windows en UTF-8 explícito (nunca PowerShell: ver AGENTS.md).
+  --estado          solo lectura: qué hay en cada lado (huella, permisos, si `jose` sigue en
+                    los keys.json). Nunca imprime una llave.
+Sin argumentos: --estado.
+
+POR QUÉ LA LLAVE ES NUEVA: la vieja (HMAC) la conocía cualquier agente con acceso a keys.json;
+reutilizarla no cerraría nada. La nueva es RSA: la finca guarda solo la pública (los gateways
+de la finca corren elevados como la cuenta de servicio y leerían cualquier secreto de allí).
+
+ORDEN (lo manda el reporte b-puertas, acciones_vivas): 1) desplegar el código 2.13.0 del hub
+y del cliente, 2) --generar, 3) --desplegar-finca, 4) --estado. Antes de 1 el hub viejo sigue
+aceptando la firma HMAC vieja de jose: por eso `jose` se quita también de la finca.
+
+ROLLBACK: `--revertir` restaura el keys.json de la Mac desde el último .bak-*-llave-jose y
+aparta keys-jose*.json a .retirada-<fecha> (no borra). En la finca: restaurar a mano el .bak
+(el comando exacto lo imprime --desplegar-finca).
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(AQUI, "..", "hub"))
+import jela_mail_sign as S  # noqa: E402
+import jela_orden as O  # noqa: E402
+
+FECHA = time.strftime("%Y%m%d")
+FINCA = os.environ.get("JELA_LLAVE_FINCA", "finca")
+FINCA_ESTADO = r"C:\Users\agente\.jela-state"
+
+
+def _escribir(path, datos, modo):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, modo)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(datos, fh, ensure_ascii=False, indent=2)
+    os.chmod(tmp, modo)
+    os.replace(tmp, path)
+
+
+def generar():
+    r = O.rutas()
+    est = os.path.dirname(r["llave_jose"])
+    keys = os.path.join(est, "keys.json")
+    priv = S.cargar_llave_jose(r["llave_jose"])
+    if priv:
+        print(f"= llave de Jose ya existe (huella {priv.get('huella')}): no se regenera")
+    else:
+        if os.path.exists(r["llave_jose"]):
+            sys.exit(f"! {r['llave_jose']} existe pero no es una llave válida: revísalo a mano")
+        priv, pub = S.generar_llave_jose()
+        _escribir(r["llave_jose"], priv, 0o600)
+        _escribir(r["pub_jose"], pub, 0o644)
+        print(f"+ llave de Jose creada, huella {pub['huella']} (privada 0600, pública 0644)")
+    if not S.cargar_pub_jose(r["pub_jose"]):
+        pub = {k: priv[k] for k in ("alg", "n", "e", "huella") if k in priv}
+        _escribir(r["pub_jose"], pub, 0o644)
+        print("+ pública regenerada desde la privada")
+    try:
+        with open(keys, encoding="utf-8") as fh:
+            llavero = json.load(fh)
+    except (OSError, ValueError) as e:
+        sys.exit(f"! no pude leer {keys}: {e}")
+    if "jose" in llavero:
+        bak = f"{keys}.bak-{FECHA}-llave-jose"
+        if not os.path.exists(bak):
+            with open(keys, "rb") as a, open(os.open(bak, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as b:
+                b.write(a.read())
+        llavero.pop("jose")
+        _escribir(keys, llavero, 0o600)
+        print(f"- `jose` quitada de {keys} (respaldo {bak})")
+    else:
+        print(f"= {keys} ya no tiene `jose`")
+
+
+FINCA_PY = r'''
+import json, os, shutil, sys, time
+est = r"%s"
+keys = os.path.join(est, "keys.json")
+d = json.load(open(keys, encoding="utf-8"))
+if "jose" in d:
+    bak = keys + ".bak-%s-llave-jose"
+    if not os.path.exists(bak):
+        shutil.copy2(keys, bak)
+    d.pop("jose")
+    tmp = keys + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, keys)
+    print("- jose quitada del keys.json de la finca; respaldo", bak)
+else:
+    print("= el keys.json de la finca ya no tiene jose")
+pub = json.load(open(os.path.join(est, "keys-jose.pub.json"), encoding="utf-8"))
+print("= publica en la finca, huella", pub.get("huella"))
+'''
+
+
+def desplegar_finca():
+    r = O.rutas()
+    pub = S.cargar_pub_jose(r["pub_jose"])
+    if not pub:
+        sys.exit("! no hay pública de Jose en la Mac: corre --generar primero")
+    destino = FINCA + ":" + FINCA_ESTADO.replace("\\", "/") + "/keys-jose.pub.json"
+    subprocess.run(["scp", "-q", r["pub_jose"], destino], check=True)
+    print(f"+ pública copiada a {destino} (huella {pub['huella']})")
+    p = subprocess.run(["ssh", FINCA, "py -3 -"], input=FINCA_PY % (FINCA_ESTADO, FECHA),
+                       text=True, capture_output=True, encoding="utf-8")
+    print(p.stdout.strip())
+    if p.returncode:
+        sys.exit(f"! la finca devolvió {p.returncode}: {p.stderr.strip()[-300:]}")
+    print(f"  rollback en la finca: copiar {FINCA_ESTADO}\\keys.json.bak-{FECHA}-llave-jose "
+          "sobre keys.json (con py -3, no PowerShell)")
+
+
+def estado():
+    r = O.rutas()
+    out = {}
+    priv = S.cargar_llave_jose(r["llave_jose"])
+    pub = S.cargar_pub_jose(r["pub_jose"])
+    out["mac_privada"] = bool(priv)
+    out["mac_privada_modo"] = oct(os.stat(r["llave_jose"]).st_mode & 0o777) if priv else None
+    out["mac_publica_huella"] = pub.get("huella") if pub else None
+    try:
+        with open(os.path.join(os.path.dirname(r["llave_jose"]), "keys.json"), encoding="utf-8") as fh:
+            out["mac_keys_json_tiene_jose"] = "jose" in json.load(fh)
+    except (OSError, ValueError):
+        out["mac_keys_json_tiene_jose"] = None
+    out["rastro_usos"] = (sum(1 for _ in open(r["uso_llave_jose"], encoding="utf-8"))
+                          if os.path.exists(r["uso_llave_jose"]) else 0)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0 if (priv and pub and out["mac_keys_json_tiene_jose"] is False) else 1
+
+
+def revertir():
+    r = O.rutas()
+    est = os.path.dirname(r["llave_jose"])
+    keys = os.path.join(est, "keys.json")
+    baks = sorted(f for f in os.listdir(est) if f.startswith("keys.json.bak-") and f.endswith("-llave-jose"))
+    if baks:
+        with open(os.path.join(est, baks[-1]), "rb") as a:
+            contenido = a.read()
+        fd = os.open(keys + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as b:
+            b.write(contenido)
+        os.replace(keys + ".tmp", keys)
+        print(f"< {keys} restaurado desde {baks[-1]}")
+    for p in (r["llave_jose"], r["pub_jose"]):
+        if os.path.exists(p):
+            os.rename(p, f"{p}.retirada-{FECHA}")
+            print(f"< {p} apartada a .retirada-{FECHA}")
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else "--estado"
+    if arg == "--generar":
+        generar()
+    elif arg == "--desplegar-finca":
+        desplegar_finca()
+    elif arg == "--revertir":
+        revertir()
+    elif arg == "--estado":
+        sys.exit(estado())
+    else:
+        sys.exit(__doc__)

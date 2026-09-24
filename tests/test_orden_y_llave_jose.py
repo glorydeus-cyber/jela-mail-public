@@ -10,7 +10,7 @@ Las tres puertas de suplantación de Jose (auditoría 2026-09-23, cluster b-puer
 
 Aislamiento: TODO vive en un temporal (JELA_ORDEN_RAIZ + parches de jela_mail_config); el hub
 es uno local en un puerto libre de 127.0.0.1. Nada toca ~/.jela-state, ~/.hermes ni el hub vivo.
-Falsabilidad: cada regla en positivo y en negativo; los mutantes de `herramientas/mutantes_puertas.py`
+Falsabilidad: cada regla en positivo y en negativo; los mutantes de `tests/mutantes_puertas.py` (`python3 tests/mutantes_puertas.py .`)
 ponen esta suite en rojo.
 """
 import hashlib
