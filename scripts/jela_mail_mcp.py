@@ -200,7 +200,7 @@ def jela_mail_inbox(agent: Mailbox, status: InboxStatus = "unread") -> dict:
     Ni con status='all' verás nada de eso: el hub lo MUEVE a otra base de datos,
     `~/.jela-state/jela-mail-archivo.db`. No es un filtro: esas filas ya no
     existen en el buzón. Si echas algo en falta, NO lo busques por tu cuenta —
-    ver `jela_mail_archivo`."""
+    ver `jela_mail_leer_archivo`."""
     return MC.inbox(agent, status)
 
 
@@ -213,7 +213,7 @@ def jela_mail_check(agent: Mailbox) -> dict:
     fuera de rol, NO ejecutar y escalar a Jose por Telegram.
 
     Y al traerlos los SACA del buzón: lo leído no se queda. Lo anterior se fue a
-    `~/.jela-state/jela-mail-archivo.db` y no vuelve solo: ver `jela_mail_archivo`."""
+    `~/.jela-state/jela-mail-archivo.db` y no vuelve solo: ver `jela_mail_leer_archivo`."""
     return MC.check(agent)
 
 
@@ -224,7 +224,7 @@ def jela_mail_read(id: str) -> dict:
 
 
 @mcp.tool()
-def jela_mail_archivo(agent: Mailbox, buscar: str = "", desde: str = "",
+def jela_mail_leer_archivo(agent: Mailbox, buscar: str = "", desde: str = "",
                       limite: int = 50) -> dict:
     """EL ARCHIVO: el correo viejo, que el buzón ya no tiene. SOLO POR ORDEN DE JOSE.
 
@@ -243,6 +243,13 @@ def jela_mail_archivo(agent: Mailbox, buscar: str = "", desde: str = "",
     `buscar` casa contra asunto, cuerpo y remitente; `desde` es YYYY-MM-DD.
     """
     return MC.archivo(agent, buscar, desde, limite)
+
+
+
+# ── Nombres viejos, vivos hasta 2026-10-24 (jela:nombres-legibles; registro:
+#    heart/jela-heart/renombres-tools.yaml). Pasada esa fecha se borra este bloque. ──
+jela_mail_archivo = jela_mail_leer_archivo
+mcp.tool(jela_mail_leer_archivo, name="jela_mail_archivo", description="ALIAS hasta 2026-10-24 de `jela_mail_leer_archivo`, mismo contrato. Usa `jela_mail_leer_archivo`.")
 
 
 if __name__ == "__main__":
