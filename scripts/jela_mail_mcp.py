@@ -134,7 +134,9 @@ def jela_mail_send(sender: Remitente, to: Mailbox, subject: str, body: str,
     cierra el hilo. TECHO DE JOSE: pasado el salto 9 (más 9 por cada aprobación
     registrada) el hub rechaza SIEMPRE (422, techo:true), aun con motivo válido —
     pide la aprobación de Jose por TELEGRAM y, con su OK, regístrala con
-    jela_mail_aprobar_hilo: el MISMO hilo gana 9 rondas más, cada una con motivo.
+    jela_mail_aprobar_hilo(message_id, nota, orden_ref='telegram:<id de SU mensaje>'): la
+    tool verifica esa prueba y la firma con la llave de Jose; el MISMO hilo gana 9 rondas
+    más, cada una con motivo. Sin la prueba de su OK no se registra nada.
     Devuelve id + sig_status (ok/BAD/unsigned/nokey) + attachments (conteo) + urgency
     (+ urgency_forced:true si el código forzó text en un audit)."""
     return MC.send(sender, to, type, subject, body, refs or [], attachments or [],
@@ -167,20 +169,29 @@ def jela_mail_reply(original_id: str, sender: Remitente, subject: str, body: str
     pendiente, NO respondas: el silencio cierra el hilo. TECHO DE JOSE: pasado el
     salto 9 (más 9 por aprobación) el hub rechaza SIEMPRE (422, techo:true), aun con
     motivo válido — pide el OK de Jose por TELEGRAM y regístralo con
-    jela_mail_aprobar_hilo: el MISMO hilo gana 9 rondas más."""
+    jela_mail_aprobar_hilo(message_id, nota, orden_ref='telegram:<id de SU mensaje>'): el
+    MISMO hilo gana 9 rondas más. Sin la prueba de su OK no se registra nada."""
     return MC.reply(original_id, sender, type, subject, body,
                     refs or [], attachments or [], urgency, continuar)
 
 
 @mcp.tool()
-def jela_mail_aprobar_hilo(message_id: str, nota: str) -> dict:
+def jela_mail_aprobar_hilo(message_id: str, nota: str, orden_ref: str = "") -> dict:
     """Registra la aprobación de JOSE para que un hilo pasado el techo del gate de
     continuación siga en el MISMO hilo: +9 rondas (cada una exige su motivo firmado
     `continuar`). ÚSALO SOLO tras el OK EXPLÍCITO de Jose, dado por Telegram — tú
-    solo lo transcribes; registrarlo sin su OK es falsificación y queda en el log
-    del hub. `nota` (≥15 chars, obligatoria): cuándo/dónde dio Jose el OK y qué
-    pendiente justifica seguir. Devuelve root del hilo y su techo vigente."""
-    return MC.aprobar(message_id, nota)
+    solo lo transcribes. `nota` (≥15 chars, obligatoria): cuándo/dónde dio Jose el OK y
+    qué pendiente justifica seguir.
+    `orden_ref` (OBLIGATORIA desde jela-mail 2.13.0): la PRUEBA de su OK —
+    'telegram:<platform_message_id de SU mensaje>' (lo normal), 'session:<id>' (una sesión
+    de Claude Code donde él tecleó, o su sesión de Telegram) o 'mail:<id>' (un correo suyo
+    firmado). La tool la VERIFICA en la Mac (tiene que ser de Jose, de las últimas 24 h, con
+    fuerza alta), y solo entonces firma la aprobación con la llave de Jose y deja rastro en
+    ~/.jela-state/jela-mail/uso-llave-jose.jsonl (quién la usó y para qué). Una sesión de
+    agente (jela-mail, cron, kanban, subagent, oneshot…) NO es prueba. Sin orden_ref válida
+    devuelve error y el hub no registra nada. Devuelve root del hilo, su techo vigente y la
+    orden citada (detalle + extracto)."""
+    return MC.aprobar(message_id, nota, orden_ref)
 
 
 @mcp.tool()

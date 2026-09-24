@@ -26,8 +26,12 @@ Rutas:
                                        tope por pareja (2.12.2): 429 si from ya mando
                                        JELA_MAIL_TOPE_PAREJA_HORA (20) correos a `to`
                                        en la ultima hora (jose y hub exentos)
-  POST /aprobar {id,aprobado_por:'jose',nota} → registra el OK de Jose: el hilo de ese
-                                       mensaje gana 9 rondas más (cada una con motivo)
+  POST /aprobar {id,aprobado_por:'jose',nota,orden_ref,ts,firma} → registra el OK de Jose:
+                                       el hilo de ese mensaje gana 9 rondas más (cada una con
+                                       motivo). Desde 2.13.0 exige la PRUEBA de la orden
+                                       (orden_ref) y la FIRMA RSA de Jose sobre
+                                       (id,nota,orden_ref,ts); 422 si falta (el token no basta)
+  POST /send con from=jose            → 422 salvo firma RSA de Jose (2.13.0)
   GET  /inbox?agent=X[&status=unread][&full=1]       → peek (full=body+refs, NO consume)
                                        + desalojados_sin_leer_7d: cuantos correos SIN LEER le
                                        saco el tope del buzon en 7 dias (viven en el archivo)
@@ -51,7 +55,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.12.2"
+VERSION = "2.13.0"
 
 
 def _sha_fuentes():
@@ -111,6 +115,14 @@ GATE_TOPE_PAREJA_HORA = int(os.environ.get("JELA_MAIL_TOPE_PAREJA_HORA", "20"))
 GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "5"))
 GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
 GATE_RONDAS_POR_APROBACION = int(os.environ.get("JELA_MAIL_GATE_RONDAS_POR_APROBACION", "9"))
+APROBAR_VENTANA_S = 900
+APROBAR_SIN_ORDEN = (
+    "[APROBACIÓN DE JOSE jela-mail] NO se registró. Una aprobación es un acto de Jose y viaja "
+    "con su PRUEBA y su FIRMA: orden_ref (telegram:<id de su mensaje> | session:<id> | "
+    "mail:<id>) y la firma de su llave sobre (id, nota, orden_ref, ts). El token del hub no "
+    "basta. CAMINO CORRECTO: la tool jela_mail_aprobar_hilo(message_id, nota, orden_ref) — "
+    "verifica la orden en la Mac y firma. Si no tienes la orden de Jose, pídesela por "
+    "Telegram; sin ella, el silencio cierra el hilo.")
 
 
 def _hilo_root(refs, propio_id=None):
@@ -301,6 +313,12 @@ def _db():
         created  TEXT
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_aprob_root ON gate_aprobaciones(root)")
+    # puerta 2 (auditoría 2026-09-23): la aprobación guarda la PRUEBA de la orden de Jose y
+    # su firma. Filas viejas quedan con '' (se aprobaron sin prueba: el rastro lo dice).
+    acols = {r["name"] for r in conn.execute("PRAGMA table_info(gate_aprobaciones)").fetchall()}
+    for col in ("orden_ref", "firma", "ts_firma"):
+        if col not in acols:
+            conn.execute(f"ALTER TABLE gate_aprobaciones ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
     # ── libro del tope por pareja (v2.12.2). Vive en el BUZON a proposito: el archivo se
     # lleva los mensajes en minutos, y un tope que contara mensajes veria siempre cero. ──
     conn.execute("""CREATE TABLE IF NOT EXISTS pareja_envios(
@@ -357,11 +375,34 @@ def _att_meta(db, msg_id):
     return [{k: r[k] for k in ("id", "name", "mime", "size", "sha256")} for r in rows]
 
 
+def _fila_mensaje(db, mid):
+    """La fila de un mensaje por id: buzón primero, archivo después (seguir una referencia
+    que ya se tiene en la mano, igual que GET /message — no es pescar en el archivo)."""
+    r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if r is not None:
+        return r
+    try:
+        db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+    except sqlite3.Error:
+        return None
+    try:
+        _esquema_archivo(db)
+        return db.execute("SELECT * FROM arch.messages WHERE id=?", (mid,)).fetchone()
+    finally:
+        db.execute("DETACH DATABASE arch")
+
+
 def _row_full(r, atts=None):
     d = _row_meta(r)
     d["body"] = r["body"]
     d["refs"] = json.loads(r["refs"] or "[]")
     d["attachments"] = atts or []
+    # la firma no es secreta: viaja para que quien cite `mail:<id>` la verifique EN LOCAL con la
+    # llave pública de Jose, sin fiarse del sig_status que diga este hub (puerta 1, 2026-09-23)
+    try:
+        d["sig"] = r["sig"] or ""
+    except (IndexError, KeyError):
+        d["sig"] = ""
     return d
 
 
@@ -697,6 +738,22 @@ class Handler(BaseHTTPRequestHandler):
             continuar = (b.get("continuar") or "").strip()
             if continuar:
                 msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
+            # ── «from jose» SOLO con la firma de Jose (puerta 1, auditoría 2026-09-23) ──
+            # Jose está exento del gate de continuación y del tope por pareja (un humano no
+            # hace eco). Antes bastaba ESCRIBIR from=jose — sin firma, o con la llave vieja del
+            # keys.json común — para saltarse los dos frenos. Ahora el remitente jose se prueba
+            # con su llave RSA (solo la pública vive aquí) o no entra.
+            if frm == "jose":
+                estado_jose = S.verify(C.KEYS_FILE, msg, b.get("sig", ""))
+                if estado_jose != "ok":
+                    _log("jose_sin_firma", to=to, sig=estado_jose, rechazo=True)
+                    return self._json(422, {"error": (
+                        f"[FIRMA DE JOSE jela-mail] Tu mensaje NO se envió: dice ser de jose y su "
+                        f"firma es '{estado_jose}'. Solo Jose firma como jose, con SU llave (no la "
+                        "de keys.json). Si eres un agente, escribe como tú mismo (from=<tu "
+                        "nombre>). Si es una orden de Jose, el cliente la firma citando su prueba: "
+                        "jela_mail_client.py send --from jose --orden-ref telegram:<id> …"),
+                        "gate": "firma_jose", "sig_status": estado_jose})
             if saltos > GATE_SALTOS_LIBRES and frm != "jose":
                 # techo de Jose PRIMERO: pasado el techo ni el mejor motivo
                 # sostiene el hilo — hace falta la aprobación del humano. Cada
@@ -723,7 +780,8 @@ class Handler(BaseHTTPRequestHandler):
                             "no puede esperar, pide la aprobación de Jose por "
                             "TELEGRAM (di qué hilo es, qué queda pendiente y por qué "
                             "no espera); con su OK se registra la tool "
-                            "jela_mail_aprobar_hilo (POST /aprobar) y ESTE MISMO "
+                            "jela_mail_aprobar_hilo (POST /aprobar) citando la PRUEBA de "
+                            "su OK (orden_ref='telegram:<id de su mensaje>') y ESTE MISMO "
                             f"hilo gana {GATE_RONDAS_POR_APROBACION} rondas más, "
                             "cada una con su motivo firmado. (b) si puede esperar o "
                             "no queda trabajo real, PARA AQUÍ y no envíes nada: el "
@@ -883,19 +941,63 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(422, {"error":
                     "nota obligatoria (≥15 chars): cuándo y dónde dio Jose el OK "
                     "y para qué pendiente — es el rastro auditable."})
+            # ── la ORDEN con su PRUEBA y la FIRMA de Jose (puerta 2, auditoría 2026-09-23) ──
+            # Antes bastaba `aprobado_por: 'jose'` + una nota: con el token del hub (legible
+            # por cualquier agente) un curl aprobaba. Ahora: orden_ref con forma válida, y
+            # firma RSA de Jose sobre (id, nota, orden_ref, ts) — la hace el cliente de la Mac
+            # SOLO tras verificar la orden (jela_orden, fuerza alta). ts fresco (±15 min) y
+            # firma de un solo uso: una aprobación capturada no se reenvía.
+            orden_ref = (b.get("orden_ref") or "").strip()
+            firma = (b.get("firma") or "").strip()
+            try:
+                ts_firma = int(b.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts_firma = 0
+            clase_orden = orden_ref.partition(":")[0]
+            if clase_orden not in ("telegram", "session", "mail") or not orden_ref.partition(":")[2].strip():
+                return self._json(422, {"error": APROBAR_SIN_ORDEN, "gate": "aprobar",
+                                        "falta": "orden_ref"})
+            pub = S.cargar_pub_jose(S.ruta_pub_jose(C.KEYS_FILE))
+            datos_firma = {"id": mid, "nota": nota, "orden_ref": orden_ref, "ts": ts_firma}
+            if not pub or not S.verificar_jose(pub, "aprobar", datos_firma, firma):
+                _log("gate_aprobacion_rechazada", via=mid, motivo="firma", orden_ref=orden_ref[:80],
+                     hay_pub=bool(pub))
+                return self._json(422, {"error": APROBAR_SIN_ORDEN, "gate": "aprobar",
+                                        "falta": "firma de Jose" if pub else
+                                        "llave pública de Jose en el hub"})
+            if abs(time.time() - ts_firma) > APROBAR_VENTANA_S:
+                return self._json(422, {"error": "aprobación firmada fuera de ventana (±15 min): "
+                                        "vuelve a firmarla ahora con la misma orden_ref",
+                                        "gate": "aprobar", "falta": "ts fresco"})
             with _LOCK, _db() as db:
-                r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if db.execute("SELECT 1 FROM gate_aprobaciones WHERE firma=? LIMIT 1",
+                              (firma,)).fetchone():
+                    return self._json(422, {"error": "esa aprobación firmada ya se usó: una "
+                                            "firma de Jose sirve UNA vez", "gate": "aprobar",
+                                            "falta": "firma nueva"})
+                if clase_orden == "mail":
+                    # la prueba que SÍ vive aquí se comprueba aquí: el correo citado existe,
+                    # es de jose y su firma verificó al entrar
+                    om = _fila_mensaje(db, orden_ref[5:].strip())
+                    if not om or om["from_agent"] != "jose" or om["sig_status"] != "ok":
+                        return self._json(422, {"error": APROBAR_SIN_ORDEN, "gate": "aprobar",
+                                                "falta": "mail de jose con firma ok"})
+                # el mensaje del hilo casi siempre YA está en el archivo (leído = archivado en
+                # el acto): antes /aprobar solo miraba el buzón y daba 404 — medido: 0 filas
+                # en gate_aprobaciones en toda la historia del hub.
+                r = _fila_mensaje(db, mid)
                 if not r:
                     return self._json(404, {"error": f"sin mensaje id={mid}"})
                 root = _hilo_root(json.loads(r["refs"] or "[]"), propio_id=mid)
-                db.execute("INSERT INTO gate_aprobaciones(root,saltos_extra,nota,created) "
-                           "VALUES(?,?,?,?)",
-                           (root, GATE_RONDAS_POR_APROBACION, nota, _now()))
+                db.execute("INSERT INTO gate_aprobaciones(root,saltos_extra,nota,created,"
+                           "orden_ref,firma,ts_firma) VALUES(?,?,?,?,?,?,?)",
+                           (root, GATE_RONDAS_POR_APROBACION, nota, _now(), orden_ref,
+                            firma, str(ts_firma)))
                 extra = db.execute(
                     "SELECT COALESCE(SUM(saltos_extra),0) e FROM gate_aprobaciones "
                     "WHERE root=?", (root,)).fetchone()["e"]
                 db.commit()
-            _log("gate_aprobacion", root=root, via=mid, nota=nota[:120],
+            _log("gate_aprobacion", root=root, via=mid, nota=nota[:120], orden_ref=orden_ref[:120],
                  techo_hilo=GATE_TECHO_JOSE + extra)
             return self._json(200, {"root": root,
                                     "saltos_extra": GATE_RONDAS_POR_APROBACION,

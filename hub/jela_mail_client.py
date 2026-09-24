@@ -205,7 +205,7 @@ def health():
 
 
 def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
-         urgency="text", context="", continuar=""):
+         urgency="text", context="", continuar="", orden_ref=""):
     """attachments: lista de RUTAS a archivos del disco (se leen y firman con el mensaje).
     urgency: 'text' (despierta al agente) o 'carta' (espera a Fase 0).
     context: rutas, vaults, sesiones o referencias JELA-Brain que el destinatario necesita.
@@ -213,7 +213,10 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     cuando el hilo lleva >5 saltos entre agentes. Debe decir qué queda pendiente y por
     qué («continuar X porque quedó pendiente Y»); un acuse se rechaza en el hub (422).
     TECHO: >9 saltos (más 9 por cada aprobación registrada) el hub rechaza SIEMPRE —
-    con el OK de Jose por Telegram, `aprobar(id)` y el MISMO hilo gana 9 rondas más."""
+    con el OK de Jose por Telegram, `aprobar(id, nota, orden_ref)` y el MISMO hilo gana 9 rondas más.
+    orden_ref: SOLO para frm='jose' (2.13.0). Firmar como Jose exige su orden verificada
+    (telegram:/session:/mail:, fuerza alta) o que quien llama sea Jose en su Terminal de
+    verdad; la llave de Jose no sale de keys.json y cada uso queda en uso-llave-jose.jsonl."""
     urgency = (urgency or "text").strip().lower()
     # REGLA DURA (Jose, 2026-08-21): TEXTO = default de la casa — despierta y hace fluir la
     # vida. La única excepción estructural es claude-code: no tiene poller ni round-trip,
@@ -240,7 +243,9 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     atts = _build_attachments(attachments)
     # el digest del manifiesto entra en la firma (retrocompatible si no hay adjuntos)
     msg["att_digest"] = S.attach_digest(atts)
-    key = S.ensure_key(C.KEYS_FILE, frm)
+    es_jose = frm.lower() == S.JOSE
+    if not es_jose:
+        key = S.ensure_key(C.KEYS_FILE, frm)
     # Sello de origen: un sello viejo del MISMO remitente se reemplaza (un hilo largo
     # no acumula sesiones muertas); los sellos de otros agentes viajan intactos —
     # son los que el poller usa para devolverles SU reply a SU sesión viva.
@@ -249,7 +254,17 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
     stamp, live = origin_stamp(frm)
     if stamp:
         refs.append(stamp)
-    payload = dict(msg, refs=refs, sig=S.sign(key, msg))
+    if es_jose:
+        # puerta 1 (auditoría 2026-09-23): «de jose» se firma con SU llave, tras SU prueba
+        try:
+            firmado = S.firmar_jose("mail", {"canonical": S.canonical(msg)}, orden_ref=orden_ref,
+                                    para_que=f"correo a {to}: {(subject or '')[:80]}")
+        except S.LlaveDeJoseError as e:
+            return {"error": str(e), "gate": "firma_jose"}
+        sig = firmado["sig"]
+    else:
+        sig = S.sign(key, msg)
+    payload = dict(msg, refs=refs, sig=sig)
     payload.pop("att_digest", None)          # el hub lo recomputa; no viaja
     if atts:
         payload["attachments"] = atts
@@ -366,12 +381,32 @@ def read(mid):
     return _req("POST", "/read", {"id": mid})
 
 
-def aprobar(mid, nota):
+def aprobar(mid, nota, orden_ref=""):
     """Registra la aprobación de JOSE para que el hilo de `mid` siga pasado el
     techo: +9 rondas en el MISMO hilo (cada una con su motivo firmado).
     SOLO tras el OK explícito de Jose por Telegram — quien llama solo lo
-    transcribe; `nota` (≥15 chars) dice cuándo/dónde dio el OK y para qué."""
-    return _req("POST", "/aprobar", {"id": mid, "aprobado_por": "jose", "nota": nota})
+    transcribe; `nota` (≥15 chars) dice cuándo/dónde dio el OK y para qué.
+    `orden_ref` (2.13.0, obligatoria): la PRUEBA de ese OK — `telegram:<id de su mensaje>`,
+    `session:<id>` o `mail:<id>`. Se verifica AQUÍ (jela_orden, fuerza alta) y solo entonces
+    se firma con la llave de Jose; el hub rechaza (422) lo que no venga firmado."""
+    orden_ref = str(orden_ref or "").strip()
+    nota = str(nota or "").strip()
+    if not orden_ref:
+        import jela_orden as O
+        return {"error": "falta orden_ref. " + O.MENSAJE_ORDEN, "gate": "aprobar"}
+    ts = int(time.time())
+    datos = {"id": mid, "nota": nota, "orden_ref": orden_ref, "ts": ts}
+    try:
+        firmado = S.firmar_jose("aprobar", datos, orden_ref=orden_ref,
+                                para_que=f"aprobar hilo de {mid}")
+    except S.LlaveDeJoseError as e:
+        return {"error": str(e), "gate": "aprobar"}
+    r = _req("POST", "/aprobar", {"id": mid, "aprobado_por": "jose", "nota": nota,
+                                   "orden_ref": orden_ref, "ts": ts, "firma": firmado["sig"]})
+    if isinstance(r, dict) and not r.get("error"):
+        r["orden"] = {"ref": orden_ref, "detalle": firmado["orden"].get("detalle"),
+                      "extracto": firmado["orden"].get("extracto")}
+    return r
 
 
 def peek(mid):
@@ -430,6 +465,7 @@ def main():
     s.add_argument("--body", default="")
     s.add_argument("--ref", action="append")
     s.add_argument("--attach", action="append", help="ruta a archivo a adjuntar (repetible)")
+    s.add_argument("--orden-ref", default="", help="SOLO con --from jose: prueba de la orden (telegram:<id>|session:<id>|mail:<id>); sin ella, solo desde la Terminal de Jose")
     i = sub.add_parser("inbox"); i.add_argument("--agent", required=True); i.add_argument("--status", default="unread")
     i.add_argument("--full", action="store_true", help="incluye body+refs sin consumir")
     ar = sub.add_parser("archivo", help="busca en EL ARCHIVO (lo que el buzon ya no muestra)")
@@ -444,6 +480,7 @@ def main():
     ap = sub.add_parser("aprobar", help="registra el OK de Jose (dado por Telegram): el hilo del mensaje gana 9 rondas más")
     ap.add_argument("--id", required=True, help="un mensaje del hilo")
     ap.add_argument("--nota", required=True, help="cuándo/dónde dio Jose el OK y para qué pendiente (≥15 chars)")
+    ap.add_argument("--orden-ref", required=True, help="prueba del OK de Jose: telegram:<id de su mensaje>|session:<id>|mail:<id>")
     rp = sub.add_parser("reply")
     rp.add_argument("--id", required=True, help="id del mensaje original")
     rp.add_argument("--from", dest="frm", required=True)
@@ -460,13 +497,13 @@ def main():
     dl.add_argument("--out", required=True, help="ruta de salida (archivo o directorio)")
     a = p.parse_args()
     if a.cmd == "health": _pp(health())
-    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context, a.continuar))
+    elif a.cmd == "send": _pp(send(a.frm, a.to, a.type, a.subject, a.body, a.ref, a.attach, a.urgency, a.context, a.continuar, a.orden_ref))
     elif a.cmd == "inbox": _pp(inbox(a.agent, a.status, a.full))
     elif a.cmd == "archivo": _pp(archivo(a.agent, a.buscar, a.desde, a.limite))
     elif a.cmd == "archivar": _pp(archivar(a.agent or None))
     elif a.cmd == "check": _pp(check(a.agent))
     elif a.cmd == "read": _pp(read(a.id))
-    elif a.cmd == "aprobar": _pp(aprobar(a.id, a.nota))
+    elif a.cmd == "aprobar": _pp(aprobar(a.id, a.nota, a.orden_ref))
     elif a.cmd == "reply":
         body = a.body
         if a.body_file:

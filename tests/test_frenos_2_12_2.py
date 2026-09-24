@@ -183,10 +183,20 @@ class LogConFecha(unittest.TestCase):
 
 class TopePorPareja(PuertasHTTP):
     def _enviar(self, frm, to, cuerpo):
+        m = {"from": frm, "to": to, "type": "fyi", "subject": "s", "body": cuerpo,
+             "urgency": "carta"}
+        if frm == "jose":
+            # 2.13.0: la exención de jose solo vale con SU firma (puertas, auditoría 2026-09-23).
+            # La suite firma con un par de prueba y deja la pública junto a keys.json.
+            import jela_mail_sign as S
+            if not hasattr(TopePorPareja, "_priv"):
+                TopePorPareja._priv, TopePorPareja._pub = S.generar_llave_jose()
+            canon = {k: m[k] for k in ("from", "to", "type", "subject")}
+            canon["body"] = cuerpo
+            m["sig"] = S._firmar_rsa(TopePorPareja._priv, "mail", {"canonical": S.canonical(canon)})
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/send",
-            data=json.dumps({"from": frm, "to": to, "type": "fyi", "subject": "s",
-                             "body": cuerpo, "urgency": "carta"}).encode(),
+            data=json.dumps(m).encode(),
             headers={"X-JELA-Token": H.TOKEN, "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -211,8 +221,26 @@ class TopePorPareja(PuertasHTTP):
         self.assertEqual(self._enviar("vulcanus", "gilgamesh", "la vuelta")[0], 200)
 
     def test_jose_esta_exento(self):
-        for i in range(H.GATE_TOPE_PAREJA_HORA + 3):
-            self.assertEqual(self._enviar("jose", "vulcanus", f"orden {i}")[0], 200)
+        # la pública de prueba en un temporal: ArchivoBase NO aísla KEYS_FILE, y escribir
+        # junto a él podría tocar ~/.jela-state si la suite corre con el HOME de verdad
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(C, "KEYS_FILE", os.path.join(td, "keys.json")):
+            self._enviar("jose", "vulcanus", "genera el par")  # crea _priv/_pub (y rebota: sin pública)
+            import jela_mail_sign as S
+            Path(S.ruta_pub_jose(C.KEYS_FILE)).write_text(json.dumps(TopePorPareja._pub),
+                                                          encoding="utf-8")
+            for i in range(H.GATE_TOPE_PAREJA_HORA + 3):
+                self.assertEqual(self._enviar("jose", "vulcanus", f"orden {i}")[0], 200)
+
+    def test_jose_sin_firma_ya_no_esta_exento(self):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/send",
+            data=json.dumps({"from": "jose", "to": "vulcanus", "type": "fyi", "subject": "s",
+                             "body": "curl sin firma"}).encode(),
+            headers={"X-JELA-Token": H.TOKEN, "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 422)
 
     def test_un_reenvio_identico_no_cuenta_ni_se_frena(self):
         for i in range(H.GATE_TOPE_PAREJA_HORA - 1):

@@ -32,6 +32,15 @@ import jela_mail_hub as hub  # noqa: E402
 import jela_mail_sign as sign  # noqa: E402
 
 TOKEN = "token-de-prueba"
+# Desde 2.13.0 (puertas de suplantación, auditoría 2026-09-23) «from jose» y /aprobar exigen
+# la firma RSA de Jose: la suite firma con un par de prueba cuya pública deja junto a keys.json.
+_PAR_JOSE = {}
+
+
+def _llave_jose():
+    if not _PAR_JOSE:
+        _PAR_JOSE["priv"], _PAR_JOSE["pub"] = sign.generar_llave_jose()
+    return _PAR_JOSE["priv"]
 MOTIVO_OK = "continuar el casting de voz porque quedó pendiente elegir la voz final"
 
 
@@ -89,6 +98,8 @@ class GateContinuarHTTPTests(unittest.TestCase):
         ]
         for p in cls._patches:
             p.start()
+        _llave_jose()
+        (td / "keys-jose.pub.json").write_text(json.dumps(_PAR_JOSE["pub"]), encoding="utf-8")
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), hub.Handler)
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -142,9 +153,18 @@ class GateContinuarHTTPTests(unittest.TestCase):
         self.assertNotIn("urgency_demoted", r)
 
     def test_jose_exento_del_gate_incluso_sobre_el_techo(self):
+        m = self._msg("orden de jose en hilo hondo", _saltos(12), frm="jose", to="gilgamesh")
+        canon = {"from": "jose", "to": "gilgamesh", "type": "fyi", "subject": m["subject"],
+                 "body": m["body"]}
+        m["sig"] = sign._firmar_rsa(_llave_jose(), "mail", {"canonical": sign.canonical(canon)})
+        code, r = self._send(m)
+        self.assertEqual((code, r.get("sig_status")), (200, "ok"))
+
+    def test_jose_sin_su_firma_ya_no_se_salta_el_gate(self):
+        # antes bastaba escribir from=jose (curl con el token) para saltarse los dos frenos
         code, r = self._send(self._msg("orden de jose en hilo hondo", _saltos(12),
                                        frm="jose", to="gilgamesh"))
-        self.assertEqual(code, 200)
+        self.assertEqual((code, r.get("gate")), (422, "firma_jose"))
 
     def test_salto_9_con_motivo_valido_pasa(self):
         # el borde: 9 saltos es lo MÁXIMO que sostiene un motivo firmado
@@ -162,6 +182,14 @@ class GateContinuarHTTPTests(unittest.TestCase):
         self.assertNotIn("id", r)  # rechazado = NO entra al buzón
 
     def _aprobar(self, payload):
+        # si trae nota y aprobado_por=jose, la firma «Jose» (la suite hace de cliente de la Mac)
+        if payload.get("aprobado_por") == "jose" and "firma" not in payload:
+            import time as _t
+            payload = dict(payload, orden_ref=payload.get("orden_ref", "telegram:1458"),
+                           ts=int(_t.time()))
+            datos = {"id": payload["id"], "nota": (payload.get("nota") or "").strip(),
+                     "orden_ref": payload["orden_ref"], "ts": payload["ts"]}
+            payload["firma"] = sign._firmar_rsa(_llave_jose(), "aprobar", datos)
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/aprobar",
             data=json.dumps(payload).encode("utf-8"), method="POST")

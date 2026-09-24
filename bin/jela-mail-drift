@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.abspath(HUB_DIR))
 import jela_mail_config as C  # noqa: E402
 
 FICHEROS = ("jela_mail_hub.py", "jela_mail_client.py", "jela_mail_config.py",
-            "jela_mail_sign.py", "jela_mail_poller.py")
+            "jela_mail_sign.py", "jela_mail_poller.py", "jela_orden.py")
 
 
 def _sha(path):
