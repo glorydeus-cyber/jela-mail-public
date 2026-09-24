@@ -61,6 +61,60 @@ LATIDO_DIR = os.environ.get("JELA_MAIL_LATIDO_DIR") or os.path.join(C.STATE_DIR,
 LATIDO_MAX = int(os.environ.get("JELA_MAIL_LATIDO_MAX", "180"))      # seg: 3 pasadas del adaptador
 WAKE_MAX_INTENTOS = int(os.environ.get("JELA_MAIL_WAKE_MAX_INTENTOS", "2"))
 LOG_MAX = int(os.environ.get("JELA_MAIL_POLLER_LOG_MAX", str(5 * 1024 * 1024)))
+# El estado del freno de agentes (immune/jela-fallback-watch, plugin jela-freno-agentes). Se
+# carga por ruta: es otro repo y el poller no puede depender de que esté; sin él, despierta
+# como siempre (y el plugin, si está cargado en Hermes, frena igual en la primera llamada).
+FRENO_ESTADO_PY = os.environ.get("JELA_FRENO_ESTADO_PY") or os.path.expanduser(
+    "~/Developer/JELA-Corpus/immune/jela-fallback-watch/plugin/jela-freno-agentes/estado.py")
+_FRENO = {"mod": None, "probado": False}
+
+
+def _wake_env(agent, base=None):
+    """El entorno de un despertar (ronda 2 del freno de agentes, 2026-09-24).
+
+    · HERMES_SESSION_SOURCE=jela-mail (+ _EXPLICIT=1, como hace `hermes chat --source`): sin
+      esto `hermes -z` etiqueta la sesión `oneshot` (run_agent._session_source_for_agent), la
+      misma etiqueta que el `hermes -z` que Jose escribe en su Terminal. Medido 2026-09-24 en
+      ~/.hermes/state.db: 38 sesiones oneshot, 25 de ellas despertares de este poller («Tienes
+      N mensaje(s) nuevo(s) en tu buzon») y 13 pruebas a mano; las 76 `jela-mail` son del
+      adaptador del gateway. `-z` no tiene `--source` (solo lo tiene `hermes chat`), pero lee la
+      variable: el E2E con `hermes -z` real deja la fila en `jela-mail`.
+    · JELA_MAIL_DESPERTAR=<agente>: el freno cuenta el gasto de TODOS los despertares de ese
+      agente juntos (cada despertar es una sesión nueva; por sesión, cada uno empezaba de cero).
+    Pasa por jela-wake sin tocarlo: su `exec hermes` hereda el entorno."""
+    env = dict(base if base is not None else os.environ)
+    env.update({"HERMES_SESSION_SOURCE": "jela-mail", "HERMES_SESSION_SOURCE_EXPLICIT": "1",
+                "JELA_MAIL_DESPERTAR": agent})
+    return env
+
+
+def _freno_mod():
+    if not _FRENO["probado"]:
+        _FRENO["probado"] = True
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("jela_freno_estado", FRENO_ESTADO_PY)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _FRENO["mod"] = mod
+        except Exception as e:  # sin el freno instalado, el poller sigue como siempre
+            print(f"ℹ️  freno de agentes no disponible ({FRENO_ESTADO_PY}: {type(e).__name__}); "
+                  f"despierto sin consultarlo")
+    return _FRENO["mod"]
+
+
+def _frenado(agent):
+    """True si Jose todavía no autorizó seguir a un agente cuyos despertares frenó el freno.
+    No se despierta: el despertar nacería frenado igual (0 pedidos al modelo), pero pagaría el
+    arranque, el título y un intento del tope por correo."""
+    mod = _freno_mod()
+    if mod is None:
+        return False
+    try:
+        return bool(mod.frenada_vigente(f"despertar:{agent}"))
+    except Exception as e:
+        print(f"⚠️  {agent}: no pude leer el freno ({e}); despierto")
+        return False
 
 
 def _despertar_suelto(cmd, agent, env):
@@ -237,6 +291,10 @@ def _wake_origin_agent(route, message, dry=False):
     if dry:
         print(f"🔔 [dry-run] origin-wake {origin} ← reply {mid} de {reply_agent} → {cmd[0]} ...")
         return cmd
+    if _frenado(origin):
+        print(f"⛔ origin-wake {origin}: sus despertares están frenados (freno de agentes) — no "
+              f"despierto; el reply ya está en su chat y Jose decide con /sigue")
+        return None
     ahora = time.time()
     if ahora - float(_load_state().get(origin, 0) or 0) < COOLDOWN:
         print(f"⏳ origin-wake {origin} en cooldown: el reply {mid} ya está entregado en su "
@@ -247,7 +305,7 @@ def _wake_origin_agent(route, message, dry=False):
     # otro despertar.
     _actualizar_estado(lambda s: s.__setitem__(origin, ahora))
     try:
-        _despertar_suelto(cmd, origin, dict(os.environ, JELA_WAKE_FORCE="1"))
+        _despertar_suelto(cmd, origin, _wake_env(origin, dict(os.environ, JELA_WAKE_FORCE="1")))
         if not dry:
             print(f"🔔 origin-wake {origin} ← reply {mid} de {reply_agent}")
         return cmd
@@ -484,6 +542,13 @@ def poll_once(dry=False, verbose=True):
             continue
         n = len(textos)
         ids = [m.get("id", "") for m in textos]
+        # FRENO DE AGENTES: si Jose no dio la orden, no se despierta ni se gasta un intento del
+        # correo (tras su /sigue, la próxima pasada lo despierta como siempre).
+        if not dry and _frenado(agent):
+            _avisar_si_cambia("frenado", agent, sorted(ids),
+                              f"⛔ {agent}: {n} sin leer, pero sus despertares están frenados por el "
+                              f"freno de agentes — no despierto hasta la orden de Jose (/sigue)")
+            continue
         last = float(_load_state().get(agent, 0) or 0)
         if now - last < COOLDOWN:
             if verbose:
@@ -510,7 +575,7 @@ def poll_once(dry=False, verbose=True):
             # FORCE: el poller es el DUEÑO del cooldown (ya lo estampó arriba);
             # sin esto, jela-wake lee ese mismo stamp y se salta el despertar
             # (deadlock: desde el endurecimiento 2026-07-15 ningún wake corría).
-            env = dict(os.environ, JELA_WAKE_FORCE="1")
+            env = _wake_env(agent, dict(os.environ, JELA_WAKE_FORCE="1"))
             _despertar_suelto(cmd, agent, env)
             fired += 1
         except Exception as e:
