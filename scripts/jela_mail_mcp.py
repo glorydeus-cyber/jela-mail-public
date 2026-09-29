@@ -9,7 +9,7 @@ almacén de verdad vive en el hub; este server no guarda estado.
 DOS ALMACENES, NO UNO (Jose 2026-09-22): el BUZON (jela-mail.db) tiene lo vivo; el
 ARCHIVO (jela-mail-archivo.db) tiene lo que ya paso. El correo viejo se MUEVE del
 primero al segundo, asi que las tools del buzon no pueden ensenarlo. Al archivo
-solo se entra por jela_mail_archivo, y SOLO cuando Jose lo ordena explicitamente.
+solo se entra por jela_mail_leer_archivo, y SOLO cuando Jose lo ordena explicitamente.
 
 FastMCP (stdio), mismo patrón que Infrastructure/JELA-BRAIN/scripts/jela_brain_mcp.py.
 Correr por ruta absoluta → sys.path[0]=scripts/ y añadimos hub/ para el cliente.
@@ -255,13 +255,6 @@ def jela_mail_leer_archivo(agent: Mailbox, buscar: str = "", desde: str = "",
     `buscar` casa contra asunto, cuerpo y remitente; `desde` es YYYY-MM-DD.
     """
     return MC.archivo(agent, buscar, desde, limite)
-
-
-
-# ── Nombres viejos, vivos hasta 2026-10-24 (jela:nombres-legibles; registro:
-#    heart/jela-heart/renombres-tools.yaml). Pasada esa fecha se borra este bloque. ──
-jela_mail_archivo = jela_mail_leer_archivo
-mcp.tool(jela_mail_leer_archivo, name="jela_mail_archivo", description="ALIAS hasta 2026-10-24 de `jela_mail_leer_archivo`, mismo contrato. Usa `jela_mail_leer_archivo`.")
 
 
 if __name__ == "__main__":
