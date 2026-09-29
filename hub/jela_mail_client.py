@@ -230,6 +230,11 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
         if urgency != "carta":
             urgency = "carta"
             forced = True
+    elif (mtype or "").strip().lower() == "aviso":
+        # aviso de MAQUINA (Jose 2026-09-29): SIEMPRE carta, jamas despierta al modelo.
+        if urgency != "carta":
+            urgency = "carta"
+            forced = True
     elif mtype in ("review-request", "review-verdict"):
         if urgency != "text":
             urgency = "text"
@@ -284,6 +289,9 @@ def send(frm, to, mtype="fyi", subject="", body="", refs=None, attachments=None,
         if to.lower() == "claude-code":
             result["urgency_forced_reason"] = (
                 "claude-code sin poller ni round-trip: siempre carta/fire-and-forget")
+        elif (mtype or "").strip().lower() == "aviso":
+            result["urgency_forced_reason"] = (
+                "aviso de maquina: siempre carta, nunca despierta al modelo")
         else:
             result["urgency_forced_reason"] = (
                 "audit (review-request/review-verdict) siempre text")

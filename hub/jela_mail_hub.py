@@ -55,7 +55,7 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 
 
 def _sha_fuentes():
@@ -694,6 +694,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error":
                     "urgency inválido. Usa 'carta' (input diferido: espera Fase 0) o "
                     "'text' (input requerido: el poller despierta al agente ya)."})
+            # ── REGLA DURA (Jose 2026-09-29): type='aviso' = aviso de MAQUINA (sensor, backstop,
+            # cron sin modelo). SIEMPRE carta: lo fuerza el hub, no el remitente, porque un
+            # sensor que olvida el campo caia al default 'text' y despertaba al modelo con la
+            # sesion entera (backstop de la finca, 7 despertares en 7 dias). Lista negativa:
+            # no toca las conversaciones entre agentes ni review-request/review-verdict. ──
+            urgency_forced = False
+            if str(b.get("type") or "").strip().lower() == "aviso" and urgency != "carta":
+                urgency = "carta"
+                urgency_forced = True
             # ── context: opcional. Exigirlo rompería todo sender desplegado (el CLI y
             # los clientes de la finca mandan ""); el MCP lo exige como contrato de
             # agente — el hub solo lo persiste y lo devuelve. ──
@@ -867,6 +876,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"id": mid, "status": "unread",
                                     "sig_status": sig_status,
                                     "attachments": len(atts), "urgency": urgency,
+                                    "urgency_forced": urgency_forced,
                                     "saltos": saltos})
         if u.path == "/check":
             agent = (b.get("agent") or "").lower()

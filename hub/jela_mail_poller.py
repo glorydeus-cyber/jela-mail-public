@@ -465,6 +465,72 @@ def _deliver_routed_reply(agent, message, dry=False):
         return {"success": False, "error": f"route-deliver: {type(e).__name__}: {e}"}
 
 
+# ── AVISOS DE MAQUINA -> BANDEJA (Jose 2026-09-29) ──────────────────────────────────────
+# Un aviso de sensor (type=aviso, siempre carta: lo fuerza el hub) NO es correo para un
+# agente: es un hallazgo del sistema. Va a la bandeja de reparacion (A2) por la MISMA puerta
+# que `reparacion_pedir` (peticiones.jsonl) y sale en el agregado de las 7:30 pm. SIN modelo:
+# el poller ya sondea cada 15 s y aqui solo mueve una linea de un fichero a otro.
+# Lista negativa: solo los avisos dirigidos a vulcanus (dueno de la bandeja); ni tocar
+# las conversaciones entre agentes ni las cartas normales; nunca despierta a nadie.
+BANDEJA_PETICIONES = os.environ.get("JELA_BANDEJA_PETICIONES") or os.path.expanduser(
+    "~/.jela-state/reparacion/peticiones.jsonl")
+
+
+def _resumen_aviso(m):
+    """Asunto de la bandeja: el subject + las lineas de cambios del cuerpo (`  - ...`)."""
+    asunto = str(m.get("subject") or "aviso de maquina").strip()
+    lineas = [l.strip()[2:].strip() for l in str(m.get("body") or "").splitlines()
+              if l.strip().startswith("- ")]
+    if lineas:
+        return (asunto + ": " + " | ".join(lineas))[:600]
+    cuerpo = " ".join(str(m.get("body") or "").split())
+    return (asunto + (": " + cuerpo if cuerpo else ""))[:600]
+
+
+def _anotar_en_bandeja(m):
+    """'anotado' | 'ya_estaba'. Idempotente por clave (= id del correo)."""
+    mid = str(m.get("id") or "")
+    clave = f"peticion:aviso:{mid}"[:180]
+    os.makedirs(os.path.dirname(BANDEJA_PETICIONES), exist_ok=True)
+    if os.path.exists(BANDEJA_PETICIONES):
+        with open(BANDEJA_PETICIONES, encoding="utf-8", errors="replace") as f:
+            for linea in f:
+                try:
+                    if json.loads(linea).get("clave") == clave:
+                        return "ya_estaba"
+                except ValueError:
+                    continue
+    fila = {"clave": clave, "emisor": str(m.get("from_agent") or "aviso"),
+            "asunto": _resumen_aviso(m), "por_que": str(m.get("body") or "").strip()[:1500],
+            "urgencia": "normal", "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "salencia": 0.6, "origen_mail": mid}
+    with open(BANDEJA_PETICIONES, "a", encoding="utf-8") as f:
+        f.write(json.dumps(fila, ensure_ascii=False) + "\n")
+    return "anotado"
+
+
+def _avisos_a_bandeja(messages):
+    """Saca de `messages` los type=aviso, los anota en la bandeja y los marca leidos.
+    Devuelve lo que NO era aviso (y los avisos que no se pudieron anotar/ACKear: quedan
+    unread y se reintentan en la pasada siguiente, sin perdida)."""
+    quedan = []
+    for m in messages:
+        if str(m.get("mtype") or m.get("type") or "").strip().lower() != "aviso":
+            quedan.append(m)
+            continue
+        mid = str(m.get("id") or "")
+        try:
+            estado = _anotar_en_bandeja(m)
+            r = MC.read(mid)
+            if isinstance(r, dict) and "error" in r:
+                raise RuntimeError(f"ack fallo: {r['error']}")
+            print(f"📥 aviso {mid} → bandeja de reparación ({estado}), sin modelo")
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠️  aviso {mid}: no pasó a la bandeja ({e}) — queda unread, reintento")
+            quedan.append(m)
+    return quedan
+
+
 def _avisar_si_cambia(clave, agent, valor, texto):
     """Imprime `texto` solo cuando `valor` cambia respecto a la pasada anterior: el log
     repetía la misma línea cada 15 s (p.ej. «13 cartas» de gilgamesh, toda la noche)."""
@@ -485,6 +551,8 @@ def poll_once(dry=False, verbose=True):
                 print(f"⚠️  hub no responde ({r['error']}) — pasada abortada")
             break  # si el hub no contesta a uno, no contesta a ninguno: una línea, no cinco
         messages = [m for m in r.get("messages", []) if isinstance(m, dict)]
+        if agent == "vulcanus" and not dry:
+            messages = _avisos_a_bandeja(messages)   # avisos de maquina: bandeja, no modelo
         # UN SOLO LECTOR: con el adaptador de gateway vivo, aquí solo queda lo que él no
         # sabe hacer — entregar un reply con ruta firmada de Telegram.
         vivo = _adaptador_vivo(agent)

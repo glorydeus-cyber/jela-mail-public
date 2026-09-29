@@ -37,7 +37,7 @@ Mailbox = Literal["lumina", "aurelius", "leo", "vulcanus", "claude-code",
 Remitente = Literal["lumina", "aurelius", "leo", "vulcanus", "claude-code",
                     "ignis", "copiloto", "cocuyo", "gilgamesh"]
 MessageType = Literal["review-request", "review-verdict", "consult", "handoff",
-                      "question", "actionable", "instructional", "fyi", "store"]
+                      "question", "actionable", "instructional", "fyi", "store", "aviso"]
 InboxStatus = Literal["unread", "all"]
 # `urgency` era el ÚNICO parámetro con valores cerrados declarado como `str`
 # pelado: los válidos vivían en la descripción, no en el esquema. Consecuencia
@@ -98,7 +98,7 @@ def jela_mail_send(sender: Remitente, to: Mailbox, subject: str, body: str,
     jose, ignis, copiloto, cocuyo (NO 'claude'; el de Claude Code es 'claude-code'). El hub no
     valida: un destinatario fuera del roster crea un buzón fantasma que nadie lee.
     type ∈ {review-request, review-verdict, consult, handoff, question, actionable,
-    instructional, fyi, store}. `attachments` = lista de RUTAS a archivos del disco local
+    instructional, fyi, store, aviso}. `aviso` = aviso de MAQUINA: el codigo lo fuerza SIEMPRE a 'carta' (nunca despierta). `attachments` = lista de RUTAS a archivos del disco local
     (se leen, se firman con el mensaje y viajan al hub; cap 25MB c/u por defecto).
     `urgency` = MODO DE ENVÍO. DEFAULT 'text' (la casa, desde 2026-08-21) — TEXTO = INPUT
     REQUERIDO: el poller despierta al destinatario y lo procesa YA. 'carta' = INPUT DIFERIDO:
