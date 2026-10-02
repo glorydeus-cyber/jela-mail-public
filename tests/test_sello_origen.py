@@ -289,6 +289,28 @@ class SelloOrigenPollerTests(unittest.TestCase):
         read.assert_not_called()
 
 
+# EL E2E ES A PEDIDO (Jose 2026-10-02, disco lleno). El python de Hermes contra una raiz
+# temporal NUEVA instala ahi todas sus herramientas: medido ese dia, 125 s y 2,2 GB por
+# arranque. La fila del Canon corre esta suite cada hora con tope de 45 s; el tope mataba el
+# grupo antes de que TemporaryDirectory limpiara, y quedaban dos copias de 1,7 GB por hora
+# (16 ese dia, 19 GB). Se corre con JELA_MAIL_E2E=1; si un tope lo mata, la proxima corrida
+# barre los huerfanos de mas de 30 min.
+_E2E = os.environ.get("JELA_MAIL_E2E") == "1"
+_PREFIJO_E2E = "jm-e2e-"
+
+
+def _barrer_e2e_huerfanos(edad_min_s=1800):
+    import shutil
+    raiz = Path(tempfile.gettempdir())
+    for d in raiz.glob(_PREFIJO_E2E + "*"):
+        try:
+            if time.time() - d.stat().st_mtime > edad_min_s:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+@unittest.skipUnless(_E2E, "E2E pesado (instala Hermes en un temporal, ~2 GB): JELA_MAIL_E2E=1")
 @unittest.skipUnless(HERMES_PY.exists() and (HERMES_SRC / "hermes_state.py").exists(),
                      "sin venv de Hermes: el espejo E2E no se puede probar aqui")
 class OriginDeliverE2ETests(unittest.TestCase):
@@ -296,8 +318,12 @@ class OriginDeliverE2ETests(unittest.TestCase):
     SessionDB de Hermes (esquema real, no inventado). Falsable: si el script deja de
     escribir, la tabla messages queda vacia."""
 
+    @classmethod
+    def setUpClass(cls):
+        _barrer_e2e_huerfanos()
+
     def test_refleja_el_reply_como_dato_externo_en_la_sesion_viva(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=_PREFIJO_E2E) as td:
             base = Path(td) / "hermes"
             home = base / "profiles" / "aurelius"
             home.mkdir(parents=True)
@@ -332,7 +358,7 @@ class OriginDeliverE2ETests(unittest.TestCase):
     def test_sesion_cerrada_por_agent_close_se_refleja_con_su_estado(self):
         """El caso del 2026-09-07: Hermes estampo agent_close al cerrarse Desktop y el reply
         llego despues. Se escribe igual y el transcript dice que la sesion estaba cerrada."""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=_PREFIJO_E2E) as td:
             base = Path(td) / "hermes"
             home = base / "profiles" / "aurelius"
             home.mkdir(parents=True)
@@ -365,7 +391,7 @@ class OriginDeliverE2ETests(unittest.TestCase):
             self.assertIn("Instalada y registrada", rows[0][0])
 
     def test_sesion_con_frontera_explicita_rechaza_sin_escribir(self):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=_PREFIJO_E2E) as td:
             base = Path(td) / "hermes"
             (base / "profiles" / "aurelius").mkdir(parents=True)
             _state_db(str(base), "aurelius", [("s-cerrada", "desktop", time.time() - 100, time.time() - 5, None, "session_reset")])
