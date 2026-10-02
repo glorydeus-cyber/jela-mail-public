@@ -295,8 +295,25 @@ class SelloOrigenPollerTests(unittest.TestCase):
 # grupo antes de que TemporaryDirectory limpiara, y quedaban dos copias de 1,7 GB por hora
 # (16 ese dia, 19 GB). Se corre con JELA_MAIL_E2E=1; si un tope lo mata, la proxima corrida
 # barre los huerfanos de mas de 30 min.
+#
+# EL TEMPORAL NO TOCA LOS LANZADORES REALES (2026-10-02, jcg-299b12b00230). Lo que instalaba
+# era la «finalizacion de actualizacion» de Hermes: SessionDB carga agent.process_bootstrap,
+# que corre hermes_bootstrap; este saca el almacen de herramientas de HERMES_HOME, instala en
+# el temporal y REESCRIBE ~/.hermes/hermes-agent/.hermes/bin/hermes con el python del
+# temporal. Al borrarse el temporal, `hermes` del PATH y el gateway quedaban sin interprete
+# (exit 126). HERMES_DISABLE_LAZY_INSTALLS=1 es el interruptor que Hermes documenta para
+# pruebas: prepare_launch no corre y el E2E pasa en ~1 s y 280 KB. La guarda de lanzadores
+# falla y restaura si algo vuelve a escribirlos.
 _E2E = os.environ.get("JELA_MAIL_E2E") == "1"
 _PREFIJO_E2E = "jm-e2e-"
+_SIN_INSTALAR = {"HERMES_DISABLE_LAZY_INSTALLS": "1"}
+_LANZADORES = [HERMES_SRC / ".hermes" / "bin" / "hermes", HERMES_SRC / ".hermes" / "bin" / "hermes-acp",
+               Path.home() / ".local" / "bin" / "hermes", Path.home() / ".local" / "bin" / "hermes-acp",
+               Path.home() / ".local" / "bin" / "hermes-agent"]
+
+
+def _foto_lanzadores():
+    return {p: p.read_bytes() for p in _LANZADORES if p.is_file()}
 
 
 def _barrer_e2e_huerfanos(edad_min_s=1800):
@@ -310,7 +327,7 @@ def _barrer_e2e_huerfanos(edad_min_s=1800):
             pass
 
 
-@unittest.skipUnless(_E2E, "E2E pesado (instala Hermes en un temporal, ~2 GB): JELA_MAIL_E2E=1")
+@unittest.skipUnless(_E2E, "E2E a pedido (arranca el python de Hermes contra un temporal): JELA_MAIL_E2E=1")
 @unittest.skipUnless(HERMES_PY.exists() and (HERMES_SRC / "hermes_state.py").exists(),
                      "sin venv de Hermes: el espejo E2E no se puede probar aqui")
 class OriginDeliverE2ETests(unittest.TestCase):
@@ -322,12 +339,23 @@ class OriginDeliverE2ETests(unittest.TestCase):
     def setUpClass(cls):
         _barrer_e2e_huerfanos()
 
+    def setUp(self):
+        foto = _foto_lanzadores()
+
+        def _guarda():
+            tocados = [str(p) for p, b in foto.items() if not p.is_file() or p.read_bytes() != b]
+            for p in tocados:
+                Path(p).write_bytes(foto[Path(p)])
+                os.chmod(p, 0o755)
+            self.assertEqual(tocados, [], "el E2E reescribio lanzadores reales de Hermes (restaurados)")
+        self.addCleanup(_guarda)
+
     def test_refleja_el_reply_como_dato_externo_en_la_sesion_viva(self):
         with tempfile.TemporaryDirectory(prefix=_PREFIJO_E2E) as td:
             base = Path(td) / "hermes"
             home = base / "profiles" / "aurelius"
             home.mkdir(parents=True)
-            env = dict(os.environ, HERMES_HOME=str(home), JELA_MAIL_HERMES_BASE=str(base))
+            env = dict(os.environ, HERMES_HOME=str(home), JELA_MAIL_HERMES_BASE=str(base), **_SIN_INSTALAR)
             boot = subprocess.run(
                 [str(HERMES_PY), "-c",
                  "import sys; sys.path.insert(0, %r); from hermes_state import SessionDB; "
@@ -362,7 +390,7 @@ class OriginDeliverE2ETests(unittest.TestCase):
             base = Path(td) / "hermes"
             home = base / "profiles" / "aurelius"
             home.mkdir(parents=True)
-            env = dict(os.environ, HERMES_HOME=str(home), JELA_MAIL_HERMES_BASE=str(base))
+            env = dict(os.environ, HERMES_HOME=str(home), JELA_MAIL_HERMES_BASE=str(base), **_SIN_INSTALAR)
             boot = subprocess.run(
                 [str(HERMES_PY), "-c",
                  "import sys; sys.path.insert(0, %r); from hermes_state import SessionDB; "
@@ -395,7 +423,7 @@ class OriginDeliverE2ETests(unittest.TestCase):
             base = Path(td) / "hermes"
             (base / "profiles" / "aurelius").mkdir(parents=True)
             _state_db(str(base), "aurelius", [("s-cerrada", "desktop", time.time() - 100, time.time() - 5, None, "session_reset")])
-            env = dict(os.environ, JELA_MAIL_HERMES_BASE=str(base))
+            env = dict(os.environ, JELA_MAIL_HERMES_BASE=str(base), **_SIN_INSTALAR)
             proc = subprocess.run([str(HERMES_PY), str(ROOT / "bin" / "jela-mail-origin-deliver")],
                                   input=json.dumps({"agent": "aurelius", "session_id": "s-cerrada"}),
                                   env=env, capture_output=True, text=True, timeout=60)
