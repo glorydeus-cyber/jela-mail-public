@@ -23,7 +23,10 @@ except ModuleNotFoundError as e:  # pragma: no cover
 # suite se quedó en rojo sin que nadie lo viera (cabo jela-mail-suite-roja-en-head).
 MAILBOXES = list(mail.Mailbox.__args__)
 TYPES = ["review-request", "review-verdict", "consult", "handoff", "question",
-         "actionable", "instructional", "fyi", "store"]
+         "actionable", "instructional", "fyi", "store", "aviso"]
+# Buzones de máquinas AJENAS (2.15.0): se les escribe, pero nadie de esta casa firma como
+# ellos — su llave vive solo en su máquina y en el hub (credencial por agente).
+AJENOS = ("lumina-cc",)
 
 
 class MailEnumContracts(unittest.TestCase):
@@ -41,11 +44,13 @@ class MailEnumContracts(unittest.TestCase):
     def test_ningun_agente_firma_como_jose(self):
         """2.12.2: el remitente es el roster MENOS jose. El hub exime a jose del gate y
         del tope por pareja; firmar como el pasaba los dos frenos con sig_status=ok."""
-        esperado = [m for m in MAILBOXES if m != "jose"]
+        esperado = [m for m in MAILBOXES if m != "jose" and m not in AJENOS]
         for tool in ("jela_mail_send", "jela_mail_reply"):
             with self.subTest(tool=tool):
                 enum = self.tools[tool]["properties"]["sender"]["enum"]
                 self.assertNotIn("jose", enum)
+                for ajeno in AJENOS:
+                    self.assertNotIn(ajeno, enum, "la Mac no firma como una máquina ajena")
                 self.assertEqual(enum, esperado)
 
     def test_message_type_and_inbox_status_are_published(self):

@@ -1,7 +1,7 @@
-# JELA-Mail 2.12.2 📨
+# JELA-Mail 2.15.0 📨
 
-**Versión viva:** `2.12.2` (2026-09-23) — un solo lector por buzón, frenos del poller y tope
-por pareja. Que el hub vivo corre esta misma versión se comprueba con `bin/jela-mail-drift`
+**Versión viva:** `2.15.0` (2026-10-07) — credencial POR AGENTE para máquinas ajenas (Lumina-CC en
+la Dell de Casa-A). Que el hub vivo corre esta misma versión se comprueba con `bin/jela-mail-drift`
 (exit 0 = idénticos).
 
 Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno estable a la sesión originaria.
@@ -26,6 +26,29 @@ sesión Hermes/Telegram
 - **Session routing:** replies con ruta no ejecutan `hermes -z`; se entregan directamente al canal y se reflejan como **dato externo** (`role=user`) en la sesión originaria.
 
 El transporte histórico por `AgentMail/`, `HumanMail/` y `agent_comm.py` está retirado.
+
+## Credencial por agente (2.15.0) — máquinas ajenas
+
+El token compartido (`~/.jela-state/hub-token`) abre TODOS los buzones: es de las máquinas de Jose
+(Mac + finca) y no cambia. Una máquina AJENA recibe un token propio cuya huella sha256 vive en
+`~/.jela-state/agent-tokens.json` del hub (nunca el token):
+
+```json
+{"<sha256 del token>": {"agent": "lumina-cc", "to": "*", "despierta": [], "nota": "..."}}
+```
+
+| Ruta | Con credencial por agente |
+|---|---|
+| `/inbox` `/check` `/archivo` `/ack` `/archivar` | solo `agent` = el suyo (403 si no) |
+| `/read` | solo mensajes A su buzón (no consume lo ajeno) |
+| `/message` `/attachment` | mensajes a ella o enviados por ella (`reply` hace peek del original) |
+| `/send` | `from` = ella, `to` del roster y de su lista `to`, firma `ok` obligatoria (422 si no) |
+| `/aprobar` | nunca (acto de Jose) |
+
+`despierta`: a quién puede despertar. Al resto su `text` llega como **carta** (`urgency_forced`).
+El `sig_status` de lo que recibe lo calcula el hub: la máquina ajena solo tiene SU llave.
+Alta, rotación y revocación (sin reiniciar el hub: se relee por mtime): ver el runbook de Lumina-CC.
+Pruebas: `tests/test_credencial_por_agente.py` (30) + `tests/mutantes_credencial.py` (15/15 muertos).
 
 ## Verbos
 

@@ -8,8 +8,16 @@ buzones: Mac y finca hablan con él por Tailscale.
 
 Gate de seguridad:
   • bearer token compartido (header X-JELA-Token) — ~/.jela-state/hub-token
+    → abre TODOS los buzones: es de las máquinas de Jose (Mac + finca)
+  • credencial POR AGENTE (2.15.0) — mismo header, huella sha256 en
+    ~/.jela-state/agent-tokens.json → abre SOLO el buzón de ese agente: inbox/check/
+    read/ack/archivo/message/attachment de lo suyo, /send solo como sí mismo, firmado
+    (sig ok) y a un buzón del roster; /aprobar nunca. Para máquinas AJENAS (la Dell de
+    Casa-A, Lumina-CC). `despierta` limita a quién puede despertar: al resto su
+    correo llega como carta (no despierta; se lee en la Fase 0 del agente).
   • allowlist de red: solo localhost + rango Tailscale 100.64.0.0/10
-  • firma HMAC del remitente verificada y registrada por mensaje
+  • firma HMAC del remitente verificada y registrada por mensaje (sig_status lo
+    calcula el hub: quien recibe no necesita las llaves de los demás)
 
 Rutas:
   GET  /health                      → {ok, version, agents, unread, desalojados_7d, fuentes(sha256 de
@@ -46,7 +54,7 @@ Rutas:
 
 Uso:  python jela_mail_hub.py            (bind/puerto desde jela_mail_config)
 """
-import json, os, sqlite3, sys, datetime, threading, base64, hashlib, time
+import json, os, sqlite3, sys, datetime, threading, base64, hashlib, hmac, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -55,7 +63,22 @@ import jela_mail_config as C
 import jela_mail_sign as S
 
 _LOCK = threading.Lock()
-VERSION = "2.14.0"
+VERSION = "2.15.0"
+
+# ── CREDENCIAL POR AGENTE (2.15.0, Jose 2026-10-07) ──────────────────────────
+# «jela-mail para esa Lumina en la Dell, que se comunique con los míos si hace falta».
+# Con el token compartido, quien lo tenga lee CUALQUIER buzón y escribe como cualquiera;
+# y la Dell de Casa-A es una máquina AJENA. La credencial por agente la encierra en SU
+# buzón: lo que no es suyo se rechaza aquí, en el hub, no en la buena fe del cliente.
+# LISTA NEGATIVA: no cambia NADA para el token compartido (los agentes de Jose siguen
+# exactamente igual); no sustituye a la firma HMAC (la exige además); no valida el
+# contenido (el correo sigue siendo dato, no orden); no tapa /health, que es público
+# dentro del tailnet y solo da conteos, nunca cuerpos.
+CREDENCIAL_AJENA = (
+    "[CREDENCIAL POR AGENTE jela-mail] {que}. Tu token es el de '{agente}': abre SOLO tu "
+    "buzón y firma SOLO como tú. CAMINO CORRECTO: lee y responde lo tuyo (inbox/check/read/"
+    "reply con agent='{agente}') y escribe como '{agente}', firmado con tu llave. Si de verdad "
+    "necesitas algo de otro buzón, pídeselo a ese agente por correo o díselo a Jose.")
 
 
 def _sha_fuentes():
@@ -489,12 +512,58 @@ class Handler(BaseHTTPRequestHandler):
         return self.client_address[0] if self.client_address else ""
 
     def _gate(self):
+        """Red + token. Deja en `self._cred` quién entra: None = token compartido (todo
+        el hub, las máquinas de Jose); dict = credencial POR AGENTE (solo lo suyo)."""
+        self._cred = None
         ip = self._client_ip()
         if not any(ip.startswith(p) for p in C.TAILNET_PREFIXES):
             self._json(403, {"error": f"IP fuera de tailnet: {ip}"}); return False
-        if self.headers.get("X-JELA-Token", "") != TOKEN:
-            self._json(401, {"error": "token inválido"}); return False
-        return True
+        dado = self.headers.get("X-JELA-Token", "")
+        if dado and hmac.compare_digest(dado.encode("utf-8"), str(TOKEN).encode("utf-8")):
+            return True
+        cred = C.load_agent_tokens().get(C.token_digest(dado)) if dado else None
+        # `jose` no tiene credencial por agente: su remitente se prueba con su llave RSA
+        if cred and str(cred.get("agent") or "").strip().lower() != "jose":
+            self._cred = dict(cred, agent=str(cred["agent"]).strip().lower())
+            return True
+        self._json(401, {"error": "token inválido"}); return False
+
+    # ── credencial por agente: lo suyo y nada más ───────────────────────────
+    def _cred_agente(self):
+        """El agente de la credencial por agente, o None si entra con el token compartido."""
+        return (getattr(self, "_cred", None) or {}).get("agent")
+
+    def _ajeno(self, que, ruta, **detalle):
+        """403 con el camino correcto + rastro en el log. Devuelve None para `return`."""
+        agente = self._cred_agente()
+        _log("credencial_rechazo", agente=agente, ruta=ruta, motivo=que, **detalle)
+        self._json(403, {"error": CREDENCIAL_AJENA.format(que=que, agente=agente),
+                         "gate": "credencial", "agente": agente})
+        return None
+
+    def _es_suyo_buzon(self, agent):
+        """True si puede tocar el buzón `agent` (token compartido: todos)."""
+        propio = self._cred_agente()
+        return propio is None or (agent or "").lower() == propio
+
+    def _es_suyo_mensaje(self, fila, tambien_enviado=True):
+        """Un mensaje es suyo si va a su buzón (o, para LEER, si lo mandó él: `reply`
+        hace peek del original y `download` baja adjuntos de lo que él mismo envió)."""
+        propio = self._cred_agente()
+        if propio is None:
+            return True
+        if fila is None:
+            return False
+        if fila["to_agent"] == propio:
+            return True
+        return tambien_enviado and fila["from_agent"] == propio
+
+    @staticmethod
+    def _en_lista(valor, lista):
+        """`lista` es "*" (todos) o una lista de nombres."""
+        if lista == "*":
+            return True
+        return isinstance(lista, list) and valor in [str(x).lower() for x in lista]
 
     def _json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -540,6 +609,8 @@ class Handler(BaseHTTPRequestHandler):
             full = q.get("full", ["0"])[0].lower() in ("1", "true", "yes")
             if not agent:
                 return self._json(400, {"error": "falta agent"})
+            if not self._es_suyo_buzon(agent):
+                return self._ajeno(f"el buzón '{agent}' no es tuyo", "/inbox", buzon=agent)
             # EL ARCHIVO NO SE ASOMA POR AQUI (Jose 2026-09-22). Pedirlo por
             # /inbox no es un descuido que haya que tolerar: es la puerta
             # equivocada, y el hub lo dice en vez de servirlo callando.
@@ -576,6 +647,8 @@ class Handler(BaseHTTPRequestHandler):
             agent = (q.get("agent", [""])[0] or "").lower()
             if not agent:
                 return self._json(400, {"error": "falta agent"})
+            if not self._es_suyo_buzon(agent):
+                return self._ajeno(f"el archivo de '{agent}' no es tuyo", "/archivo", buzon=agent)
             texto = (q.get("q", [""])[0] or "").strip()
             desde = (q.get("desde", [""])[0] or "").strip()
             try:
@@ -614,8 +687,13 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK, _db() as db:
                 r = db.execute("SELECT id,msg_id,name,mime,size,sha256,data "
                                "FROM attachments WHERE id=?", (aid,)).fetchone()
+                dueno = (_fila_mensaje(db, r["msg_id"])
+                         if r is not None and self._cred_agente() else None)
             if not r:
                 return self._json(404, {"error": f"sin adjunto id={aid}"})
+            if self._cred_agente() and not self._es_suyo_mensaje(dueno):
+                return self._ajeno(f"el adjunto '{aid}' es de un correo que no es tuyo",
+                                   "/attachment", adjunto=aid)
             return self._json(200, {"id": r["id"], "msg_id": r["msg_id"], "name": r["name"],
                                     "mime": r["mime"], "size": r["size"], "sha256": r["sha256"],
                                     "data": base64.b64encode(r["data"]).decode("ascii")})
@@ -653,6 +731,9 @@ class Handler(BaseHTTPRequestHandler):
                     finally:
                         db.execute("DETACH DATABASE arch")
                     desde = "archivo"
+            if not self._es_suyo_mensaje(r):
+                return self._ajeno(f"el mensaje '{mid}' no es tuyo (ni para ti ni tuyo)",
+                                   "/message", id=mid)
             full["desde"] = desde
             return self._json(200, full)
         return self._json(404, {"error": "ruta desconocida"})
@@ -667,6 +748,11 @@ class Handler(BaseHTTPRequestHandler):
             # Barrido forzado: el archivo tambien corre solo en cada /inbox, pero
             # esto lo adelanta (util para vaciar un atraso sin esperar la ronda).
             agent = (b.get("agent") or "").lower() or None
+            if self._cred_agente():
+                # una credencial por agente barre SU buzón; sin agent no hay barrido global
+                agent = agent or self._cred_agente()
+                if not self._es_suyo_buzon(agent):
+                    return self._ajeno(f"el buzón '{agent}' no es tuyo", "/archivar", buzon=agent)
             try:
                 with _LOCK, _db() as db:
                     ids = _archivar(db, agent)
@@ -682,6 +768,18 @@ class Handler(BaseHTTPRequestHandler):
             to  = (b.get("to") or "").lower()
             if not frm or not to:
                 return self._json(400, {"error": "faltan from/to"})
+            propio = self._cred_agente()
+            if propio:
+                # máquina ajena: escribe SOLO como sí misma, SOLO a un buzón del roster
+                # (no fabrica buzones fantasma) y SOLO a quien su credencial deje.
+                if frm != propio:
+                    return self._ajeno(f"intentas escribir como '{frm}'", "/send", frm=frm, to=to)
+                if to not in [str(a).lower() for a in C.AGENTS]:
+                    return self._ajeno(f"'{to}' no es un buzón del roster {C.AGENTS}", "/send",
+                                       frm=frm, to=to)
+                if not self._en_lista(to, self._cred.get("to", "*")):
+                    return self._ajeno(f"tu credencial no escribe a '{to}'", "/send",
+                                       frm=frm, to=to)
             if to == "jose":
                 return self._json(400, {"error":
                     "buzón 'jose' retirado: usa 00 ATRIUM-JELA/0.Inbox vía jela-obsidian "
@@ -701,6 +799,14 @@ class Handler(BaseHTTPRequestHandler):
             # no toca las conversaciones entre agentes ni review-request/review-verdict. ──
             urgency_forced = False
             if str(b.get("type") or "").strip().lower() == "aviso" and urgency != "carta":
+                urgency = "carta"
+                urgency_forced = True
+            # ── una máquina AJENA despierta solo a quien Jose dijo (`despierta` de su
+            # credencial; por defecto nadie). Al resto le llega CARTA: no se pierde, no
+            # despierta, lo lee en su Fase 0. Sin esto el gateway del destinatario la
+            # trata como usuario no autorizado (código de emparejamiento, correo sin leer). ──
+            if propio and urgency == "text" and not self._en_lista(
+                    to, self._cred.get("despierta", [])):
                 urgency = "carta"
                 urgency_forced = True
             # ── context: opcional. Exigirlo rompería todo sender desplegado (el CLI y
@@ -806,6 +912,17 @@ class Handler(BaseHTTPRequestHandler):
                                             "gate": "continuacion", "saltos": saltos})
             sig = b.get("sig", "")
             sig_status = S.verify(C.KEYS_FILE, msg, sig)
+            if propio and sig_status != "ok":
+                # el token solo no basta: una máquina ajena firma con SU llave o no envía
+                _log("credencial_rechazo", agente=propio, ruta="/send", motivo="firma",
+                     sig=sig_status, to=to)
+                return self._json(422, {"error": (
+                    f"[CREDENCIAL POR AGENTE jela-mail] Tu mensaje NO se envió: la firma es "
+                    f"'{sig_status}'. Con credencial por agente el hub exige firma 'ok' con TU "
+                    f"llave ('{propio}' en tu keys.json). CAMINO CORRECTO: envía con el cliente "
+                    "(jela_mail_send/jela_mail_reply), que firma solo; si dice 'nokey', la "
+                    "llave no está dada de alta en el hub: avísale a Jose."),
+                    "gate": "credencial", "sig_status": sig_status})
             # urgency entra al dedup: re-enviar el mismo texto en OTRO modo es otra
             # intención (un 'text' correctivo no debe colapsar a la 'carta' previa)
             dedup = hashlib.sha256("|".join(
@@ -882,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             agent = (b.get("agent") or "").lower()
             if not agent:
                 return self._json(400, {"error": "falta agent"})
+            if not self._es_suyo_buzon(agent):
+                return self._ajeno(f"el buzón '{agent}' no es tuyo", "/check", buzon=agent)
             with _LOCK, _db() as db:
                 _reclaim(db, agent)
                 rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status='unread' "
@@ -924,6 +1043,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
                 if not r:
                     return self._json(404, {"error": f"sin mensaje id={mid}"})
+                if not self._es_suyo_mensaje(r, tambien_enviado=False):
+                    # /read CONSUME: solo lo que llega a SU buzón (lo enviado se mira con
+                    # GET /message, que no consume)
+                    return self._ajeno(f"el mensaje '{mid}' no es de tu buzón", "/read", id=mid)
                 atts = _att_meta(db, mid)
                 db.execute("UPDATE messages SET status='done', done_at=? WHERE id=?",
                            (time.time(), mid))
@@ -938,6 +1061,8 @@ class Handler(BaseHTTPRequestHandler):
             # Aprobación de Jose para que un hilo pasado el techo siga en el
             # MISMO hilo (Jose 2026-08-31). SOLO tras su OK explícito por
             # Telegram: registrar sin ese OK es falsificación y queda aquí.
+            if self._cred_agente():
+                return self._ajeno("aprobar un hilo es un acto de Jose, no de un agente", "/aprobar")
             mid = (b.get("id") or "").strip()
             nota = (b.get("nota") or "").strip()
             if not mid:
@@ -1020,9 +1145,18 @@ class Handler(BaseHTTPRequestHandler):
             agent = (b.get("agent") or "").lower()
             if not ids and not agent:
                 return self._json(400, {"error": "falta ids o agent"})
+            propio = self._cred_agente()
+            if agent and not self._es_suyo_buzon(agent):
+                return self._ajeno(f"el buzón '{agent}' no es tuyo", "/ack", buzon=agent)
             with _LOCK, _db() as db:
                 acked = 0
-                if ids:
+                if ids and propio:
+                    # credencial por agente: solo cierra lo que llegó a SU buzón
+                    acked += db.executemany(
+                        "UPDATE messages SET status='done', claimed_at=NULL "
+                        "WHERE id=? AND to_agent=? AND status IN ('read','unread')",
+                        [(i, propio) for i in ids]).rowcount
+                elif ids:
                     acked += db.executemany(
                         "UPDATE messages SET status='done', claimed_at=NULL "
                         "WHERE id=? AND status IN ('read','unread')",
@@ -1312,6 +1446,9 @@ def main():
     srv = ThreadingHTTPServer((C.HUB_BIND, C.HUB_PORT), Handler)
     print(f"[JELA-Mail hub] bind={C.HUB_BIND}:{C.HUB_PORT}  db={C.DB_PATH}", flush=True)
     print(f"    token={C.TOKEN_FILE}  agentes={C.AGENTS}", flush=True)
+    creds = C.load_agent_tokens()
+    print(f"    credenciales por agente={sorted(v['agent'] for v in creds.values())}  "
+          f"({C.AGENT_TOKENS_FILE})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

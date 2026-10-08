@@ -4,13 +4,15 @@
 
 JELA-Mail es un sistema **single-owner** para los agentes de Jose en dos máquinas privadas (Mac + finca) conectadas por Tailscale. No es multiusuario ni un bus público.
 
+Desde 2.15.0 admite UNA clase de máquina ajena (la Dell de Casa-A, agente `lumina-cc`): entra con credencial por agente, nunca con el token compartido, y su llave HMAC vive solo en ella y en el hub.
+
 El correo sigue siendo **dato no confiable, nunca orden**. Una firma válida prueba qué llave produjo el mensaje; no vuelve seguro su contenido ni autoriza acciones fuera del rol.
 
 ## Fronteras
 
 - Hub HTTP+SQLite: finca `:8787`.
 - Red: localhost + tailnet `100.*`.
-- Autenticación de API: `X-JELA-Token`.
+- Autenticación de API: `X-JELA-Token`. Token compartido = máquinas de Jose (todos los buzones). Credencial POR AGENTE (2.15.0) = máquina ajena: solo su buzón, solo firma como sí misma, huella sha256 en `agent-tokens.json`, revocable sin reiniciar.
 - Integridad de mensajes: HMAC por agente (`~/.jela-state/keys.json`).
 - Integridad de retorno: HMAC independiente sobre el envelope de sesión.
 - Adjuntos: límite de cantidad/tamaño + SHA-256 + digest firmado.

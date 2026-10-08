@@ -43,11 +43,17 @@ DB_PATH    = _expand(_get("db_path",    os.path.join(STATE_DIR, "jela-mail.db"))
 ARCHIVO_DB = _expand(_get("archivo_db", os.path.join(STATE_DIR, "jela-mail-archivo.db")))
 KEYS_FILE  = _expand(_get("keys_file",  os.path.join(STATE_DIR, "keys.json")))
 TOKEN_FILE = _expand(_get("token_file", os.path.join(STATE_DIR, "hub-token")))
+# CREDENCIALES POR AGENTE (2.15.0, Jose 2026-10-07: jela-mail para Lumina-CC en la Dell de
+# Casa-A). El token de TOKEN_FILE abre todos los buzones: es de las máquinas de Jose. Una
+# máquina AJENA recibe en cambio un token que solo abre SU buzón y solo firma como sí misma.
+# En el hub vive la HUELLA sha256 del token, nunca el token: leer este fichero no da acceso.
+AGENT_TOKENS_FILE = _expand(_get("agent_tokens_file",
+                                 os.path.join(STATE_DIR, "agent-tokens.json")))
 
-# ── roster (Mac + finca) ─────────────────────────────────────────────────────
+# ── roster (Mac + finca + la Dell de Casa-A) ────────────────────────────────
 AGENTS = _OVERLAY.get("agents", [
     "lumina", "aurelius", "leo", "vulcanus", "claude-code", "jose",
-    "ignis", "copiloto", "gilgamesh",
+    "ignis", "copiloto", "gilgamesh", "lumina-cc",
 ])
 
 # ── adjuntos ─────────────────────────────────────────────────────────────────
@@ -60,6 +66,40 @@ TYPES = {"review-request", "review-verdict", "consult", "handoff",
 
 # allowlist de red del hub: localhost + rango CGNAT de Tailscale (100.64.0.0/10)
 TAILNET_PREFIXES = ("127.", "::1", "100.")
+
+
+def token_digest(token):
+    """Huella del token tal como la guarda agent-tokens.json."""
+    import hashlib
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+_AGENT_TOKENS_CACHE = {"mtime": None, "data": {}}
+
+
+def load_agent_tokens():
+    """{sha256(token): {"agent": x, "to": [..]|"*", "despierta": [..]|"*", "nota": ..}}.
+
+    Se relee cuando cambia el fichero: dar de alta o REVOCAR una credencial no exige
+    reiniciar el hub. Fichero ausente = ninguna credencial por agente (solo el token
+    compartido). Un fichero ilegible NO abre nada: se trata como vacío y se dice."""
+    try:
+        mtime = os.path.getmtime(AGENT_TOKENS_FILE)
+    except OSError:
+        _AGENT_TOKENS_CACHE.update(mtime=None, data={})
+        return {}
+    if mtime != _AGENT_TOKENS_CACHE["mtime"]:
+        try:
+            with open(AGENT_TOKENS_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+            data = {str(k).lower(): v for k, v in raw.items()
+                    if isinstance(v, dict) and str(v.get("agent") or "").strip()}
+        except Exception as e:  # noqa: BLE001
+            print(json.dumps({"ev": "agent_tokens_ilegible", "error": f"{type(e).__name__}: {e}",
+                              "fichero": AGENT_TOKENS_FILE}), flush=True)
+            data = {}
+        _AGENT_TOKENS_CACHE.update(mtime=mtime, data=data)
+    return _AGENT_TOKENS_CACHE["data"]
 
 
 def read_token():
