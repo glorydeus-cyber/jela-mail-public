@@ -11,14 +11,20 @@ Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno es
 ```text
 sesión Hermes/Telegram
   └─ jela-mail-call captura+firma return route
-       └─ Hub HTTP+SQLite 24/7 (:8787, glorydeus)
+       └─ Hub HTTP+SQLite 24/7 (:8787, Mac Studio)
             └─ poller despierta el perfil Hermes destinatario
                  └─ jela_mail_reply hereda ruta+correlación
                       └─ poller entrega al chat/thread original
                            └─ mirror role=user en el session ID exacto
 ```
 
-- **Hub:** `http://100.64.0.11:8787`, SQLite en la finca.
+- **Hub:** `http://100.64.0.10:8787` (Mac Studio, desde 2026-10-23; antes en la finca).
+  LaunchAgent `com.joseelopez.jela-mail-hub`, `/usr/bin/python3` sobre `hub/jela_mail_hub.py`
+  del repo; estado aparte en `~/.jela-state/jela-mail-hub/` (buzón, archivo, `keys.json` del
+  hub, `keys-jose.pub.json`, `hub-token`, `agent-tokens.json`, `jela-mail.json` con el roster).
+  Los clientes de la Mac van por `127.0.0.1` (overlay `~/.jela-state/jela-mail.json`); las copias
+  en otras máquinas usan el default de `jela_mail_config.py`. La finca reenvía
+  `100.64.0.11:8787` a la Mac (portproxy) mientras quede algún cliente viejo.
 - **Seguridad:** tailnet + bearer token + HMAC por agente; la ruta de retorno lleva firma HMAC independiente.
 - **Mac poller:** `hub/jela_mail_poller.py`, LaunchAgent cada 15 s. Es el RESPALDO: solo
   despierta a un agente cuyo adaptador de gateway no late (ver «Frenos contra bucles»).

@@ -28,8 +28,10 @@ def _get(key, default):
         return env
     return _OVERLAY.get(key, default)
 
-# ── el HUB (vive en glorydeus, el nodo 24/7) ─────────────────────────────────
-HUB_HOST = _get("hub_host", "100.64.0.11")     # IP Tailscale de glorydeus
+# ── el HUB (vive en la Mac Studio desde 2026-10-23; antes en glorydeus) ──────
+# Default = IP Tailscale de la Mac Studio, para las copias en otras máquinas (finca,
+# Remoto, la Dell). En la Mac, ~/.jela-state/jela-mail.json pone hub_host=127.0.0.1.
+HUB_HOST = _get("hub_host", "100.64.0.10")     # IP Tailscale de la Mac Studio
 HUB_PORT = int(_get("hub_port", "8787"))
 HUB_BIND = _get("hub_bind", "0.0.0.0")            # el hub escucha en todas; el token + allowlist tailnet gatean
 BASE_URL = f"http://{HUB_HOST}:{HUB_PORT}"
