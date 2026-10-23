@@ -25,6 +25,13 @@ sesión Hermes/Telegram
   Los clientes de la Mac van por `127.0.0.1` (overlay `~/.jela-state/jela-mail.json`); las copias
   en otras máquinas usan el default de `jela_mail_config.py`. La finca reenvía
   `100.64.0.11:8787` a la Mac (portproxy) mientras quede algún cliente viejo.
+- **Plan B (hub en la finca):** la finca guarda el mismo código en `jela-mail-hub\`. Con la Mac
+  viva: `bin/jela-mail-plan-b prender` (le pasa el buzón a la finca, la prende y apunta la Mac y
+  Remoto allá) y `bin/jela-mail-plan-b apagar` (lo trae de vuelta sin perder correo);
+  `bin/jela-mail-plan-b estado` dice dónde vive. Con la Mac CAÍDA, desde cualquier máquina con
+  `ssh finca`: `powershell -NoProfile -ExecutionPolicy Bypass -File
+  C:\Users\agente\jela-mail-hub\plan-b-hub.ps1 -Accion prender` (arranca con el
+  último buzón que tenga la finca). Fuente de los scripts de la finca: `deploy/finca/`.
 - **Seguridad:** tailnet + bearer token + HMAC por agente; la ruta de retorno lleva firma HMAC independiente.
 - **Mac poller:** `hub/jela_mail_poller.py`, LaunchAgent cada 15 s. Es el RESPALDO: solo
   despierta a un agente cuyo adaptador de gateway no late (ver «Frenos contra bucles»).

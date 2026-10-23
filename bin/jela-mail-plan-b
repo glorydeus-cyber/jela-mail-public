@@ -1,0 +1,99 @@
+#!/bin/bash
+# jela-mail-plan-b — cambia el hub de JELA-Mail entre la Mac (casa normal) y la finca (plan B)
+# sin perder correo. Desde 2026-10-23 el hub vive en la Mac; la finca guarda el mismo código.
+#
+#   jela-mail-plan-b prender   hub a la FINCA: para el de la Mac, le pasa el buzón a la finca,
+#                              la prende (plan-b-hub.ps1), y apunta la Mac y Remoto a la finca.
+#   jela-mail-plan-b apagar    hub de vuelta a la MAC: apaga la finca, trae su buzón, prende el
+#                              de la Mac y apunta la Mac y Remoto a la Mac.
+#   jela-mail-plan-b estado    dónde vive el hub ahora.
+#
+# Si la Mac está CAÍDA, este comando no corre: se prende la finca a mano (ver el runbook
+# «JELA-Mail — Infraestructura»):
+#   ssh finca "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\agente\jela-mail-hub\plan-b-hub.ps1 -Accion prender"
+# y la finca arranca con el último buzón que tenga.
+set -u
+
+ACCION="${1:-}"
+HUB_ST="$HOME/.jela-state/jela-mail-hub"
+OVERLAY="$HOME/.jela-state/jela-mail.json"
+CLIENTE="$HOME/Developer/JELA-Corpus/nerves/jela-mail/hub/jela_mail_client.py"
+CHECKPOINT="$HOME/Developer/JELA-Corpus/nerves/jela-mail/deploy/finca/_checkpoint.py"
+LABEL="com.joseelopez.jela-mail-hub"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+FINCA_DIR="C:/Users/agente/jela-mail-hub"            # para scp
+FINCA_WIN='C:\Users\agente\jela-mail-hub'            # para cmd.exe
+PS1='C:\Users\agente\jela-mail-hub\plan-b-hub.ps1'
+IP_FINCA="100.64.0.11"
+IP_MAC="100.64.0.10"
+REMOTO="agente@100.64.0.12"
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR)
+
+log() { echo "[plan-b $(date +%H:%M:%S)] $*"; }
+falla() { log "FALLO: $*"; exit 1; }
+
+finca_ps() { ssh "${SSH_OPTS[@]}" finca "powershell -NoProfile -ExecutionPolicy Bypass -File $PS1 -Accion $1"; }
+
+hub_mac_vivo() { launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; }
+
+apuntar_mac() {   # $1 = host del hub para los clientes de la Mac
+    printf '{\n  "hub_host": "%s"\n}\n' "$1" > "$OVERLAY"
+    launchctl kickstart -k "gui/$(id -u)/com.mcp-daemonize.jela-mail"
+    launchctl kickstart -k "gui/$(id -u)/ai.hermes.gateway"
+    log "Mac apunta a $1 (MCP y gateway relanzados; el gateway tarda 2-4 min en reconectar)"
+}
+
+apuntar_remoto() {   # $1 = host del hub para Remoto
+    if ssh "${SSH_OPTS[@]}" "$REMOTO" "printf '{\n  \"hub_host\": \"$1\"\n}\n' > ~/.jela-state/jela-mail.json \
+        && launchctl kickstart -k gui/501/com.remoto.jela-mail-mcp && launchctl kickstart -k user/501/ai.hermes.gateway"; then
+        log "Remoto apunta a $1"
+    else
+        log "AVISO: Remoto no contesta (la iMac duerme); repúntalo luego a $1"
+    fi
+}
+
+salud() {   # $1 = host
+    JELA_MAIL_HUB_HOST="$1" /usr/bin/python3 "$CLIENTE" health 2>/dev/null \
+        | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("ok"), d.get("version"), d.get("unread"), d.get("archivo"))'
+}
+
+case "$ACCION" in
+prender)
+    ssh "${SSH_OPTS[@]}" finca "echo ok" >/dev/null || falla "la finca no contesta por ssh"
+    if hub_mac_vivo; then
+        launchctl bootout "gui/$(id -u)/$LABEL" || falla "no pude parar el hub de la Mac"
+        sleep 2
+        /usr/bin/python3 "$CHECKPOINT" "$HUB_ST" "$HUB_ST/_saliente" || { launchctl bootstrap "gui/$(id -u)" "$PLIST"; falla "checkpoint del buzón de la Mac (hub de la Mac relanzado)"; }
+        ssh "${SSH_OPTS[@]}" finca "if not exist ${FINCA_WIN}\\_entrante mkdir ${FINCA_WIN}\\_entrante" >/dev/null 2>&1
+        scp -q "${SSH_OPTS[@]}" "$HUB_ST/_saliente/jela-mail.db" "$HUB_ST/_saliente/jela-mail-archivo.db" "finca:$FINCA_DIR/_entrante/" \
+            || { launchctl bootstrap "gui/$(id -u)" "$PLIST"; falla "no pude copiar el buzón a la finca (hub de la Mac relanzado)"; }
+        rm -rf "$HUB_ST/_saliente"
+        log "hub de la Mac parado; su buzón viajó a la finca"
+    else
+        log "el hub de la Mac ya estaba parado: la finca arranca con su último buzón"
+    fi
+    finca_ps prender || { hub_mac_vivo || launchctl bootstrap "gui/$(id -u)" "$PLIST"; falla "la finca no prendió (hub de la Mac relanzado)"; }
+    apuntar_mac "$IP_FINCA"
+    apuntar_remoto "$IP_FINCA"
+    log "salud por la finca: $(salud "$IP_FINCA")"
+    ;;
+apagar)
+    finca_ps apagar || falla "la finca no se apagó: el hub sigue allá, no toco la Mac"
+    rm -f "$HUB_ST/jela-mail.db-wal" "$HUB_ST/jela-mail.db-shm" "$HUB_ST/jela-mail-archivo.db-wal" "$HUB_ST/jela-mail-archivo.db-shm"
+    scp -q "${SSH_OPTS[@]}" "finca:$FINCA_DIR/_saliente/jela-mail.db" "finca:$FINCA_DIR/_saliente/jela-mail-archivo.db" "$HUB_ST/" \
+        || falla "no pude traer el buzón de la finca: la Mac NO se prende con un buzón viejo; reintenta 'apagar' o prende la finca otra vez"
+    chmod 600 "$HUB_ST"/jela-mail*.db
+    ssh "${SSH_OPTS[@]}" finca "rmdir /s /q ${FINCA_WIN}\\_saliente" >/dev/null 2>&1
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" || falla "no pude prender el hub de la Mac"
+    sleep 3
+    log "salud en la Mac: $(salud 127.0.0.1)"
+    apuntar_mac "127.0.0.1"
+    apuntar_remoto "$IP_MAC"
+    ;;
+estado)
+    if hub_mac_vivo; then log "el hub vive en la MAC: $(salud 127.0.0.1)"; else log "el hub de la Mac está parado"; fi
+    log "por la dirección de la finca: $(salud "$IP_FINCA")"
+    ;;
+*)
+    echo "uso: jela-mail-plan-b prender|apagar|estado" >&2; exit 2 ;;
+esac
