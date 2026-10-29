@@ -119,6 +119,11 @@ def _dbs_hermes():
     h = rutas()["hermes"]
     out = [os.path.join(h, "state.db")]
     out += sorted(glob.glob(os.path.join(h, "profiles", "*", "state.db")))
+    # Un perfil con la marca `.fuera-del-cerebro` (leo-privado, Jose 2026-10-29: sus
+    # sesiones tocan los expedientes de los seminaristas) no se lee: este verificador
+    # devuelve extractos de mensajes a quien pregunta.
+    out = [p for p in out
+           if not os.path.exists(os.path.join(os.path.dirname(p), ".fuera-del-cerebro"))]
     return [p for p in out if os.path.isfile(p)]
 
 
