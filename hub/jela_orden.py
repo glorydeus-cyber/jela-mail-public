@@ -119,9 +119,9 @@ def _dbs_hermes():
     h = rutas()["hermes"]
     out = [os.path.join(h, "state.db")]
     out += sorted(glob.glob(os.path.join(h, "profiles", "*", "state.db")))
-    # Un perfil con la marca `.fuera-del-cerebro` (leo-privado, Jose 2026-10-29: sus
-    # sesiones tocan los expedientes de los seminaristas) no se lee: este verificador
-    # devuelve extractos de mensajes a quien pregunta.
+    # Un perfil con la marca `.fuera-del-cerebro` no se lee: este verificador devuelve
+    # extractos de mensajes a quien pregunta. Las sesiones sensibles del Leo normal (pase a
+    # Leo-Privado, Jose 2026-10-30) se saltan una por una en `_sesion_hermes`.
     out = [p for p in out
            if not os.path.exists(os.path.join(os.path.dirname(p), ".fuera-del-cerebro"))]
     return [p for p in out if os.path.isfile(p)]
@@ -247,8 +247,27 @@ def _sesion_claude(sid, max_horas, ahora):
                 ultimo[1], casa="claude-code", ts=ultimo[0])
 
 
+def _sesion_sensible(sid):
+    """Sesión de Leo que tocó «Leo-Privado» o corrió en local: no se extrae. Sin motor, lo es.
+    En una máquina sin el perfil leo (la finca) no hay sesiones sensibles que cuidar."""
+    if not os.path.isfile(os.path.join(rutas()["hermes"], "profiles", "leo", "state.db")):
+        return False
+    try:
+        hooks = os.path.join(os.path.expanduser("~"), "Developer", "JELA-Corpus", "heart",
+                             "jela-heart", "hooks")
+        if hooks not in sys.path:
+            sys.path.insert(0, hooks)
+        import pase_privado
+        fuera = pase_privado.fuera_del_cerebro()
+    except Exception:  # noqa: BLE001
+        return True
+    return fuera is None or sid in fuera
+
+
 def _sesion_hermes(sid, max_horas, ahora):
     corte = ahora - max_horas * 3600
+    if _sesion_sensible(sid):
+        return None
     for db in _dbs_hermes():
         try:
             c = _conn_ro(db)
