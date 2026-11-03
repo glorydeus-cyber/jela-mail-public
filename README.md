@@ -1,7 +1,7 @@
 # JELA-Mail 2.15.0 📨
 
-**Versión viva:** `2.15.0` (2026-10-07) — credencial POR AGENTE para máquinas ajenas (Lumina-CC en
-la Dell de Casa-A). Que el hub vivo corre esta misma versión se comprueba con `bin/jela-mail-drift`
+**Versión viva:** `2.15.0` (2026-10-07) — credencial POR AGENTE para máquinas ajenas (hoy Remoto; la primera,
+Lumina-CC en la máquina de Casa-A, salió el 2026-11-02). Que el hub vivo corre esta misma versión se comprueba con `bin/jela-mail-drift`
 (exit 0 = idénticos).
 
 Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno estable a la sesión originaria.
@@ -47,7 +47,7 @@ El token compartido (`~/.jela-state/hub-token`) abre TODOS los buzones: es de la
 `~/.jela-state/agent-tokens.json` del hub (nunca el token):
 
 ```json
-{"<sha256 del token>": {"agent": "lumina-cc", "to": "*", "despierta": [], "nota": "..."}}
+{"<sha256 del token>": {"agent": "remoto", "to": ["vulcanus"], "despierta": [], "nota": "..."}}
 ```
 
 | Ruta | Con credencial por agente |
@@ -60,7 +60,7 @@ El token compartido (`~/.jela-state/hub-token`) abre TODOS los buzones: es de la
 
 `despierta`: a quién puede despertar. Al resto su `text` llega como **carta** (`urgency_forced`).
 El `sig_status` de lo que recibe lo calcula el hub: la máquina ajena solo tiene SU llave.
-Alta, rotación y revocación (sin reiniciar el hub: se relee por mtime): ver el runbook de Lumina-CC.
+Alta, rotación y revocación (sin reiniciar el hub: se relee por mtime): una entrada por agente en `agent-tokens.json`; revocar = borrar su entrada.
 Pruebas: `tests/test_credencial_por_agente.py` (30) + `tests/mutantes_credencial.py` (15/15 muertos).
 
 ## Verbos

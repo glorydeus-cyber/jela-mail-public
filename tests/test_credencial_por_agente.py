@@ -1,8 +1,11 @@
-"""Credencial POR AGENTE (2.15.0, Jose 2026-10-07): jela-mail para Lumina-CC en la Dell de Casa-A.
+"""Credencial POR AGENTE (2.15.0, Jose 2026-10-07): el buzón de una máquina AJENA.
 
 El riesgo que se cierra: con el token compartido, quien lo tiene lee CUALQUIER buzón y escribe
-como cualquiera; la Dell es una máquina AJENA. Su token solo debe abrir el buzón `lumina-cc`
-y solo debe firmar como `lumina-cc`. Y el token compartido (las máquinas de Jose) sigue igual.
+como cualquiera. Una máquina AJENA recibe un token que solo abre SU buzón y solo firma como
+ella. Y el token compartido (las máquinas de Jose) sigue igual.
+
+El agente de estas pruebas es `ajeno-prueba`, que solo existe mientras corren: la primera
+máquina ajena fue la de Casa-A (`ajeno-prueba`, retirada el 2026-11-02); hoy la usa Remoto.
 
 Cada prueba que importa tiene su mutante en tests/mutantes_credencial.py: se apaga la regla en
 una copia del checkout y esta suite tiene que caer.
@@ -25,8 +28,8 @@ import jela_mail_hub as H  # noqa: E402
 import jela_mail_sign as S  # noqa: E402
 
 MAESTRO = "token-compartido-de-las-maquinas-de-jose"
-TOKEN_CC = "token-de-lumina-cc-solo-su-buzon"
-LLAVES = {"lumina-cc": "11" * 16, "vulcanus": "22" * 16, "leo": "33" * 16, "lumina": "44" * 16}
+TOKEN_CC = "token-de-ajeno-prueba-solo-su-buzon"
+LLAVES = {"ajeno-prueba": "11" * 16, "vulcanus": "22" * 16, "leo": "33" * 16, "lumina": "44" * 16}
 
 
 class HubConCredenciales(unittest.TestCase):
@@ -39,6 +42,8 @@ class HubConCredenciales(unittest.TestCase):
         base = Path(self._tmp.name)
         self._orig = (C.DB_PATH, C.ARCHIVO_DB, C.KEYS_FILE, C.AGENT_TOKENS_FILE,
                       C.TAILNET_PREFIXES, getattr(H, "TOKEN", None))
+        self._roster = C.AGENTS
+        C.AGENTS = [*C.AGENTS, "ajeno-prueba"]
         C.DB_PATH = str(base / "hub.db")
         C.ARCHIVO_DB = str(base / "archivo.db")
         C.KEYS_FILE = str(base / "keys.json")
@@ -47,8 +52,8 @@ class HubConCredenciales(unittest.TestCase):
         C._AGENT_TOKENS_CACHE.update(mtime=None, data={})
         (base / "keys.json").write_text(json.dumps(LLAVES))
         self.escribir_credenciales({C.token_digest(TOKEN_CC): {
-            "agent": "lumina-cc", "to": "*", "despierta": self.despierta,
-            "nota": "Dell de Casa-A (prueba)"}})
+            "agent": "ajeno-prueba", "to": "*", "despierta": self.despierta,
+            "nota": "máquina ajena (prueba)"}})
         H.TOKEN = MAESTRO
         self.srv = H.ThreadingHTTPServer(("127.0.0.1", 0), H.Handler)
         self.port = self.srv.server_address[1]
@@ -59,6 +64,7 @@ class HubConCredenciales(unittest.TestCase):
         self.srv.server_close()
         (C.DB_PATH, C.ARCHIVO_DB, C.KEYS_FILE, C.AGENT_TOKENS_FILE,
          C.TAILNET_PREFIXES, H.TOKEN) = self._orig
+        C.AGENTS = self._roster
         C._AGENT_TOKENS_CACHE.update(mtime=None, data={})
         self._tmp.cleanup()
 
@@ -116,7 +122,7 @@ class ElTokenCompartidoSigueIgual(HubConCredenciales):
         c, d = self.get("/inbox?agent=leo&full=1", MAESTRO)
         self.assertEqual(c, 200)
         self.assertEqual(d["count"], 1)
-        c, d = self.get("/inbox?agent=lumina-cc", MAESTRO)
+        c, d = self.get("/inbox?agent=ajeno-prueba", MAESTRO)
         self.assertEqual(c, 200)
 
     def test_maestro_escribe_sin_firma_como_antes(self):
@@ -127,7 +133,7 @@ class ElTokenCompartidoSigueIgual(HubConCredenciales):
         self.assertEqual(r["urgency"], "text")
 
     def test_token_desconocido_401(self):
-        c, _ = self.get("/inbox?agent=lumina-cc", "inventado")
+        c, _ = self.get("/inbox?agent=ajeno-prueba", "inventado")
         self.assertEqual(c, 401)
 
 
@@ -141,12 +147,12 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
                                          "sha256": __import__("hashlib").sha256(b"hola").hexdigest()}])
         self.assertEqual(c, 200, r)
         self.ajeno = r["id"]
-        c, r = self.enviar("vulcanus", "lumina-cc", MAESTRO, body="para la Dell")
+        c, r = self.enviar("vulcanus", "ajeno-prueba", MAESTRO, body="para la ajena")
         self.assertEqual(c, 200, r)
         self.suyo = r["id"]
 
     def test_inbox_propio_si(self):
-        c, d = self.get("/inbox?agent=lumina-cc&full=1", TOKEN_CC)
+        c, d = self.get("/inbox?agent=ajeno-prueba&full=1", TOKEN_CC)
         self.assertEqual(c, 200)
         self.assertEqual([m["id"] for m in d["messages"]], [self.suyo])
 
@@ -169,7 +175,7 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
     def test_read_propio_si(self):
         c, d = self.post("/read", {"id": self.suyo}, TOKEN_CC)
         self.assertEqual(c, 200)
-        self.assertEqual(d["body"], "para la Dell")
+        self.assertEqual(d["body"], "para la ajena")
 
     def test_message_ajeno_no(self):
         c, d = self.get(f"/message?id={self.ajeno}", TOKEN_CC)
@@ -179,7 +185,7 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
     def test_message_propio_y_enviado_si(self):
         c, _ = self.get(f"/message?id={self.suyo}", TOKEN_CC)
         self.assertEqual(c, 200)
-        c, r = self.enviar("lumina-cc", "vulcanus", TOKEN_CC)
+        c, r = self.enviar("ajeno-prueba", "vulcanus", TOKEN_CC)
         self.assertEqual(c, 200, r)
         c, d = self.get(f"/message?id={r['id']}", TOKEN_CC)
         self.assertEqual(c, 200, "reply() hace peek del original: lo enviado se puede mirar")
@@ -193,7 +199,7 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
     def test_archivo_ajeno_no(self):
         c, _ = self.get("/archivo?agent=leo", TOKEN_CC)
         self.assertEqual(c, 403)
-        c, _ = self.get("/archivo?agent=lumina-cc", TOKEN_CC)
+        c, _ = self.get("/archivo?agent=ajeno-prueba", TOKEN_CC)
         self.assertEqual(c, 200)
 
     def test_ack_ajeno_no_cierra_nada(self):
@@ -218,7 +224,7 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
 class LaDellSoloEscribeComoSiMisma(HubConCredenciales):
 
     def test_firmado_como_si_misma_pasa_y_sig_ok(self):
-        c, r = self.enviar("lumina-cc", "vulcanus", TOKEN_CC)
+        c, r = self.enviar("ajeno-prueba", "vulcanus", TOKEN_CC)
         self.assertEqual(c, 200, r)
         self.assertEqual(r["sig_status"], "ok")
 
@@ -232,18 +238,18 @@ class LaDellSoloEscribeComoSiMisma(HubConCredenciales):
         self.assertEqual(n, 0)
 
     def test_sin_firma_no(self):
-        c, d = self.post("/send", {"from": "lumina-cc", "to": "vulcanus", "type": "fyi",
+        c, d = self.post("/send", {"from": "ajeno-prueba", "to": "vulcanus", "type": "fyi",
                                    "subject": "s", "body": "sin firma"}, TOKEN_CC)
         self.assertEqual(c, 422)
         self.assertEqual(d["sig_status"], "unsigned")
 
     def test_firma_con_llave_ajena_no(self):
-        c, d = self.enviar("lumina-cc", "vulcanus", TOKEN_CC, firmar_con="leo")
+        c, d = self.enviar("ajeno-prueba", "vulcanus", TOKEN_CC, firmar_con="leo")
         self.assertEqual(c, 422)
         self.assertEqual(d["sig_status"], "BAD")
 
     def test_buzon_fantasma_no(self):
-        c, d = self.enviar("lumina-cc", "noexiste", TOKEN_CC)
+        c, d = self.enviar("ajeno-prueba", "noexiste", TOKEN_CC)
         self.assertEqual(c, 403)
 
     def test_from_jose_no(self):
@@ -256,13 +262,13 @@ class DespiertaSoloAQuienJoseDijo(HubConCredenciales):
     """Por defecto (despierta=[]) el correo de la Dell llega como CARTA: no despierta."""
 
     def test_text_llega_como_carta(self):
-        c, r = self.enviar("lumina-cc", "vulcanus", TOKEN_CC, urgency="text")
+        c, r = self.enviar("ajeno-prueba", "vulcanus", TOKEN_CC, urgency="text")
         self.assertEqual(c, 200, r)
         self.assertEqual(r["urgency"], "carta")
         self.assertTrue(r["urgency_forced"])
 
     def test_el_maestro_no_se_ve_afectado(self):
-        c, r = self.enviar("vulcanus", "lumina-cc", MAESTRO, urgency="text")
+        c, r = self.enviar("vulcanus", "ajeno-prueba", MAESTRO, urgency="text")
         self.assertEqual(r["urgency"], "text")
         self.assertFalse(r["urgency_forced"])
 
@@ -271,12 +277,12 @@ class DespiertaConPermiso(HubConCredenciales):
     despierta = ["vulcanus"]
 
     def test_despierta_a_vulcanus(self):
-        c, r = self.enviar("lumina-cc", "vulcanus", TOKEN_CC, urgency="text")
+        c, r = self.enviar("ajeno-prueba", "vulcanus", TOKEN_CC, urgency="text")
         self.assertEqual(r["urgency"], "text")
         self.assertFalse(r["urgency_forced"])
 
     def test_no_despierta_a_leo(self):
-        c, r = self.enviar("lumina-cc", "leo", TOKEN_CC, urgency="text")
+        c, r = self.enviar("ajeno-prueba", "leo", TOKEN_CC, urgency="text")
         self.assertEqual(r["urgency"], "carta")
 
 
@@ -284,24 +290,24 @@ class LaFirmaEntranteLaCalculaElHub(HubConCredenciales):
     """La Dell no tiene las llaves de los hermanos: el sig_status le llega hecho."""
 
     def test_sig_status_de_vulcanus_llega_ok(self):
-        self.enviar("vulcanus", "lumina-cc", MAESTRO, body="firmado")
-        c, d = self.post("/check", {"agent": "lumina-cc"}, TOKEN_CC)
+        self.enviar("vulcanus", "ajeno-prueba", MAESTRO, body="firmado")
+        c, d = self.post("/check", {"agent": "ajeno-prueba"}, TOKEN_CC)
         self.assertEqual(c, 200)
         self.assertEqual(d["messages"][0]["sig_status"], "ok")
 
     def test_suplantacion_entrante_llega_BAD(self):
-        self.enviar("vulcanus", "lumina-cc", MAESTRO, body="falso", firmar_con="leo")
-        c, d = self.post("/check", {"agent": "lumina-cc"}, TOKEN_CC)
+        self.enviar("vulcanus", "ajeno-prueba", MAESTRO, body="falso", firmar_con="leo")
+        c, d = self.post("/check", {"agent": "ajeno-prueba"}, TOKEN_CC)
         self.assertEqual(d["messages"][0]["sig_status"], "BAD")
 
 
 class RevocarSinReiniciar(HubConCredenciales):
 
     def test_revocar_corta_en_la_siguiente_llamada(self):
-        c, _ = self.get("/inbox?agent=lumina-cc", TOKEN_CC)
+        c, _ = self.get("/inbox?agent=ajeno-prueba", TOKEN_CC)
         self.assertEqual(c, 200)
         self.escribir_credenciales({})
-        c, _ = self.get("/inbox?agent=lumina-cc", TOKEN_CC)
+        c, _ = self.get("/inbox?agent=ajeno-prueba", TOKEN_CC)
         self.assertEqual(c, 401)
 
     def test_credencial_de_jose_no_existe(self):
@@ -310,10 +316,10 @@ class RevocarSinReiniciar(HubConCredenciales):
         self.assertEqual(c, 401)
 
     def test_fichero_ilegible_no_abre_nada(self):
-        c, _ = self.get("/inbox?agent=lumina-cc", TOKEN_CC)   # la credencial buena ya cargó
+        c, _ = self.get("/inbox?agent=ajeno-prueba", TOKEN_CC)   # la credencial buena ya cargó
         self.assertEqual(c, 200)
         self.escribir_credenciales(None, crudo="{esto no es json")
-        c, _ = self.get("/inbox?agent=lumina-cc", TOKEN_CC)
+        c, _ = self.get("/inbox?agent=ajeno-prueba", TOKEN_CC)
         self.assertEqual(c, 401)
 
 

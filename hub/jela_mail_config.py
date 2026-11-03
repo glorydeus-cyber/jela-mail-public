@@ -52,10 +52,12 @@ TOKEN_FILE = _expand(_get("token_file", os.path.join(STATE_DIR, "hub-token")))
 AGENT_TOKENS_FILE = _expand(_get("agent_tokens_file",
                                  os.path.join(STATE_DIR, "agent-tokens.json")))
 
-# ── roster (Mac + finca + la Dell de Casa-A) ────────────────────────────────
+# ── roster (Mac + finca) ─────────────────────────────────────────────────────
+# `lumina-cc` salió el 2026-11-02 (Jose: en la máquina de Casa-A queda solo un agente,
+# sin buzón). Las máquinas ajenas con credencial propia entran por el overlay del hub.
 AGENTS = _OVERLAY.get("agents", [
     "lumina", "aurelius", "leo", "vulcanus", "claude-code", "jose",
-    "ignis", "copiloto", "gilgamesh", "lumina-cc",
+    "ignis", "copiloto", "gilgamesh",
 ])
 
 # ── adjuntos ─────────────────────────────────────────────────────────────────

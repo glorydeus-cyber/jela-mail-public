@@ -25,8 +25,9 @@ MAILBOXES = list(mail.Mailbox.__args__)
 TYPES = ["review-request", "review-verdict", "consult", "handoff", "question",
          "actionable", "instructional", "fyi", "store", "aviso"]
 # Buzones de máquinas AJENAS (2.15.0): se les escribe, pero nadie de esta casa firma como
-# ellos — su llave vive solo en su máquina y en el hub (credencial por agente).
-AJENOS = ("lumina-cc",)
+# ellos — su llave vive solo en su máquina y en el hub (credencial por agente). Hoy ninguno
+# en el MCP: `lumina-cc` salió el 2026-11-02 (Remoto entra solo por el overlay del hub).
+AJENOS = ()
 
 
 class MailEnumContracts(unittest.TestCase):

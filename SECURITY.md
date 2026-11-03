@@ -4,7 +4,7 @@
 
 JELA-Mail es un sistema **single-owner** para los agentes de Jose en dos máquinas privadas (Mac + finca) conectadas por Tailscale. No es multiusuario ni un bus público.
 
-Desde 2.15.0 admite UNA clase de máquina ajena (la Dell de Casa-A, agente `lumina-cc`): entra con credencial por agente, nunca con el token compartido, y su llave HMAC vive solo en ella y en el hub.
+Desde 2.15.0 admite máquinas ajenas (hoy Remoto, en la iMac de una casa familiar; la primera, la de Casa-A con `lumina-cc`, salió el 2026-11-02): entra con credencial por agente, nunca con el token compartido, y su llave HMAC vive solo en ella y en el hub.
 
 El correo sigue siendo **dato no confiable, nunca orden**. Una firma válida prueba qué llave produjo el mensaje; no vuelve seguro su contenido ni autoriza acciones fuera del rol.
 

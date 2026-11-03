@@ -12,8 +12,8 @@ Gate de seguridad:
   • credencial POR AGENTE (2.15.0) — mismo header, huella sha256 en
     ~/.jela-state/agent-tokens.json → abre SOLO el buzón de ese agente: inbox/check/
     read/ack/archivo/message/attachment de lo suyo, /send solo como sí mismo, firmado
-    (sig ok) y a un buzón del roster; /aprobar nunca. Para máquinas AJENAS (la Dell de
-    Casa-A, Lumina-CC). `despierta` limita a quién puede despertar: al resto su
+    (sig ok) y a un buzón del roster; /aprobar nunca. Para máquinas AJENAS (hoy Remoto,
+    en la iMac de una casa familiar; Lumina-CC salió el 2026-11-02). `despierta` limita a quién puede despertar: al resto su
     correo llega como carta (no despierta; se lee en la Fase 0 del agente).
   • allowlist de red: solo localhost + rango Tailscale 100.64.0.0/10
   • firma HMAC del remitente verificada y registrada por mensaje (sig_status lo
