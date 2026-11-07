@@ -317,7 +317,7 @@ def _registrar_uso(ruta_log, fila):
         os.close(fd)
 
 
-def firmar_jose(para, datos, orden_ref="", para_que="", max_horas=24):
+def firmar_jose(para, datos, orden_ref="", para_que="", max_horas=24, desde_jelabot=False):
     """La ÚNICA puerta para firmar como Jose. Exige UNA de dos pruebas:
       • `orden_ref` que `jela_orden.verificar_orden_ref` da por válida con fuerza ALTA, o
       • que quien llama sea Jose en su Terminal de verdad (`jela_orden.terminal_de_jose`).
@@ -337,6 +337,17 @@ def firmar_jose(para, datos, orden_ref="", para_que="", max_horas=24):
                 "Jose exige fuerza ALTA — su mensaje de Telegram (telegram:<id>), una sesión "
                 "de Claude Code donde tecleó, o un correo con su firma.")
         via, prueba = "orden", v
+    elif desde_jelabot:
+        # Jose 2026-11-07: el clic en el selector de Jela-Bot, tras su contraseña o su huella,
+        # es su orden. SOLO para un permiso de nube con modelos con nombre (nunca «*»).
+        modelos = datos.get("modelos") if isinstance(datos, dict) else None
+        if para != "ollama-permiso" or not modelos or any(str(m).strip() == "*" for m in modelos):
+            raise LlaveDeJoseError("la vía Jela-Bot solo firma un permiso de nube para modelos "
+                                   "con nombre (nunca «*» ni otra cosa)")
+        t = O.jelabot_de_jose()
+        if not t.get("ok"):
+            raise LlaveDeJoseError("vía Jela-Bot rechazada (" + t.get("motivo", "?") + ")")
+        via, prueba = "jelabot", {"motivo": t.get("motivo")}
     else:
         t = O.terminal_de_jose()
         if not t.get("ok"):

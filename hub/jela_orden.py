@@ -491,6 +491,48 @@ def terminal_de_jose(tabla=None, pid=None, tty=None):
     return {"ok": False, "motivo": "la cadena no llega a Terminal.app", "cadena": cadena}
 
 
+# ── ¿es Jose en Jela-Bot, con su contraseña o su huella? (Jose 2026-11-07) ──────────────
+# Jose: «yo tengo que tener libertad de cambiar cuando yo quiera el modelo». Elegir un modelo
+# en el selector de Jela-Bot es SU orden: Jela-Bot pide antes Touch ID o la contraseña de la
+# Mac (LocalAuthentication, .deviceOwnerAuthentication) y solo entonces lanza el firmador.
+# Aquí se comprueba lo que se puede comprobar desde fuera: que el PADRE INMEDIATO del firmador
+# es el ejecutable real de Jela-Bot (ruta del kernel, no argv[0]) y que ese bundle pasa
+# `codesign --verify` con el requisito designado anclado al certificado «JELA Firma Local».
+# LISTA NEGATIVA: no prueba por sí sola que Jose tecleó (eso lo hace el diálogo dentro de
+# Jela-Bot; un Jela-Bot recompilado sin el diálogo y firmado con el mismo certificado pasaría:
+# la misma clase de confianza que la llave de Jose en disco); no vale para nada que no sea un
+# permiso de nube con modelos con nombre (lo exige firmar_jose); no acepta un nieto (un shell o
+# un python entre Jela-Bot y el firmador se rechaza).
+JELABOT_APP_DIR = "/Applications/Jela-Bot.app"
+JELABOT_APP = JELABOT_APP_DIR + "/Contents/MacOS/Jela-Bot"
+JELABOT_REQUISITO = ('identifier "com.jela.jelabot" and '
+                     'certificate root = H"787655be968731328e761cc10d5996c8e9b99a20"')
+
+
+def jelabot_de_jose(tabla=None, pid=None, codesign_ok=None):
+    """{ok, motivo, cadena}. `tabla` y `codesign_ok` se inyectan solo en las suites."""
+    cadena = cadena_de_padres(pid, tabla)
+    if not cadena:
+        return {"ok": False, "motivo": "sin padre conocido", "cadena": cadena}
+    padre = str(cadena[0].get("ruta") or "")
+    if padre != JELABOT_APP:
+        return {"ok": False, "motivo": f"el padre inmediato es '{padre or '?'}', no Jela-Bot "
+                f"({JELABOT_APP})", "cadena": cadena}
+    if codesign_ok is None:
+        try:
+            r = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" +
+                                JELABOT_REQUISITO, JELABOT_APP_DIR],
+                               capture_output=True, text=True, timeout=20)
+            codesign_ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            codesign_ok = False
+    if not codesign_ok:
+        return {"ok": False, "motivo": "Jela-Bot no pasa codesign con el certificado de la casa",
+                "cadena": cadena}
+    return {"ok": True, "motivo": "lo lanzó Jela-Bot (ruta del kernel + codesign) tras pedir "
+            "la contraseña o la huella de Jose", "cadena": cadena}
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="verifica una orden_ref de Jose (solo lectura)")
