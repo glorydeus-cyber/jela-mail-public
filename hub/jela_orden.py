@@ -248,9 +248,12 @@ def _sesion_claude(sid, max_horas, ahora):
 
 
 def _sesion_sensible(sid):
-    """Sesión de Leo que tocó «Leo-Privado» o corrió en local: no se extrae. Sin motor, lo es.
-    En una máquina sin el perfil leo (la finca) no hay sesiones sensibles que cuidar."""
-    if not os.path.isfile(os.path.join(rutas()["hermes"], "profiles", "leo", "state.db")):
+    """Sesión de un perfil con pase (Leo → «Leo-Privado», Lumina → «Finanzas-JELA», desde
+    2026-11-08) que tocó su carpeta o corrió en local: no se extrae. Sin motor, lo es. En una
+    máquina sin esos perfiles (la finca) no hay sesiones sensibles que cuidar."""
+    perfiles = [p for p in ("leo", "lumina")
+                if os.path.isfile(os.path.join(rutas()["hermes"], "profiles", p, "state.db"))]
+    if not perfiles:
         return False
     try:
         hooks = os.path.join(os.path.expanduser("~"), "Developer", "JELA-Corpus", "heart",
@@ -258,10 +261,13 @@ def _sesion_sensible(sid):
         if hooks not in sys.path:
             sys.path.insert(0, hooks)
         import pase_privado
-        fuera = pase_privado.fuera_del_cerebro()
+        for p in perfiles:
+            fuera = pase_privado.fuera_de(p)
+            if fuera is None or sid in fuera:
+                return True
     except Exception:  # noqa: BLE001
         return True
-    return fuera is None or sid in fuera
+    return False
 
 
 def _sesion_hermes(sid, max_horas, ahora):
