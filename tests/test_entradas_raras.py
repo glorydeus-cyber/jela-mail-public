@@ -3,7 +3,7 @@
 Por qué existe (revisión 2026-11-15): en 2.15.0 un /send con cuerpo `[]`, un /ack con
 `ids: 5` o un adjunto que no era objeto lanzaban dentro del handler; el hilo moría, el
 cliente veía `RemoteDisconnected` (sin código, sin motivo) y el log JSONL del hub no
-decía nada.
+decía nada. Y /archivo con `limite=-1` saltaba el tope de 500 (LIMIT -1 = sin límite).
 
 Aislamiento: hub de verdad en 127.0.0.1:0 con bases en un temporal; nada toca
 ~/.jela-state ni el hub vivo.
@@ -84,6 +84,24 @@ class NadaCortaLaConexion(HubLocal):
         self.assertIn("AttributeError", d["error"])
         code, d = self.pedir("GET", "/health")
         self.assertEqual(code, 200)
+
+
+class ElTopeDelArchivo(HubLocal):
+    def test_limite_negativo_o_cero_no_salta_el_tope(self):
+        with H._LOCK, H._db() as db:
+            for i in range(505):
+                db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,body,refs,"
+                           "sig,sig_status,created,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           (f"m{i:04d}", "leo", "vulcanus", "fyi", "s", "b", "[]", "",
+                            "unsigned", "2026-01-01T00:00:00", "done"))
+            db.commit()
+            H._archivar(db)
+        for limite, esperado in (("9999", 500), ("-1", 1), ("0", 1), ("3", 3)):
+            with self.subTest(limite=limite):
+                code, d = self.pedir("GET", f"/archivo?agent=vulcanus&limite={limite}")
+                self.assertEqual(code, 200, d)
+                self.assertEqual(d["count"], esperado)
+                self.assertEqual(d["archivados_total"], 505)
 
 
 if __name__ == "__main__":

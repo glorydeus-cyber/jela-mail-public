@@ -702,9 +702,12 @@ class Handler(BaseHTTPRequestHandler):
             texto = (q.get("q", [""])[0] or "").strip()
             desde = (q.get("desde", [""])[0] or "").strip()
             try:
-                limite = min(int(q.get("limite", [ARCHIVO_LIMITE_BUSQUEDA])[0]), 500)
+                limite = int(q.get("limite", [ARCHIVO_LIMITE_BUSQUEDA])[0])
             except ValueError:
                 limite = ARCHIVO_LIMITE_BUSQUEDA
+            # entre 1 y 500: en SQLite `LIMIT -1` es SIN límite, y `min(-1, 500)` lo dejaba
+            # pasar (medido: limite=-1 devolvía las 505 filas del archivo de prueba)
+            limite = max(1, min(limite, 500))
             sql = "SELECT * FROM arch.messages WHERE to_agent=?"
             params = [agent]
             if desde:
