@@ -3,7 +3,7 @@
 jela_mail_config — configuración CENTRAL del hub JELA-Mail (Fase A).
 
 TODA ruta/ancla machine-specific vive aquí (patrón de JELA-BRAIN/jela_config.py).
-Defaults = casa de Jose (hub en glorydeus vía Tailscale). Overlay por variables
+Defaults = casa de Jose (hub en la Mac Studio vía Tailscale desde 2026-10-23). Overlay por variables
 de entorno o por ~/.jela-state/jela-mail.json. Stdlib puro: corre igual en la Mac
 y en la finca (Win py312) sin tocar el venv roto de Hermes.
 """

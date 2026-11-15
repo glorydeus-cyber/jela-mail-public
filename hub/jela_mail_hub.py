@@ -2,8 +2,8 @@
 """
 jela_mail_hub — el HUB de JELA-Mail (Fase A).
 
-HTTP + SQLite, stdlib PURO (http.server + sqlite3 + hmac). Corre en glorydeus
-(nodo 24/7) sin tocar el venv roto de Hermes. Es la ÚNICA fuente de verdad de los
+HTTP + SQLite, stdlib PURO (http.server + sqlite3 + hmac). Corre en la Mac Studio
+desde 2026-10-23 (antes en glorydeus, que hoy solo le hace de puente). Es la ÚNICA fuente de verdad de los
 buzones: Mac y finca hablan con él por Tailscale.
 
 Gate de seguridad:

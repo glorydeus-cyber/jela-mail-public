@@ -88,6 +88,14 @@ class MailEnumContracts(unittest.TestCase):
                 self.assertIn(salto, desc)
                 self.assertNotIn("salto 3 ", desc)
 
+    def test_las_instrucciones_no_mandan_al_hub_viejo(self):
+        """Las instrucciones del MCP llegan a TODOS los agentes en cada sesión. Decían
+        «vía el hub 24/7 (glorydeus)»: el hub vive en la Mac Studio desde 2026-10-23 y la
+        finca es solo puente. Un agente que diagnostica el correo iba a mirar la finca."""
+        texto = mail.mcp.instructions or ""
+        self.assertNotIn("(glorydeus)", texto)
+        self.assertIn("Mac Studio", texto)
+
 
 if __name__ == "__main__":
     unittest.main()

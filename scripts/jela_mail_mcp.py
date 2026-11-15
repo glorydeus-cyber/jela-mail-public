@@ -2,7 +2,7 @@
 """
 jela_mail_mcp — MCP de JELA-Mail (Fase A).
 
-Cliente delgado del hub (glorydeus). Expone los verbos del buzón como tools MCP,
+Cliente delgado del hub (Mac Studio desde 2026-10-23; antes glorydeus). Expone los verbos del buzón como tools MCP,
 para cablear en TODOS los perfiles Hermes de AMBAS máquinas (Mac + finca). El
 almacén de verdad vive en el hub; este server no guarda estado.
 
@@ -52,7 +52,7 @@ Urgency = Literal["carta", "text"]
 mcp = FastMCP(
     "jela-mail",
     instructions=(
-        "JELA-Mail: correo entre agentes vía el hub 24/7 (glorydeus). "
+        "JELA-Mail: correo entre agentes vía el hub 24/7 (Mac Studio desde 2026-10-23; la finca solo le hace de puente). "
         "BUZONES VÁLIDOS (roster canónico): lumina, aurelius, leo, vulcanus, gilgamesh, "
         "claude-code, jose, ignis, copiloto, cocuyo. NO existe 'lumina-cc': la máquina de "
         "Casa-A ya no tiene buzón (un agente trabaja sin correo). NO existe 'claude' — el buzón de "
