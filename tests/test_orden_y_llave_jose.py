@@ -143,6 +143,19 @@ def montar_casa(raiz):
     return est
 
 
+class _PaseFalso:
+    """`pase_privado` de mentira (heart/jela-heart/hooks). `_sesion_sensible` lo importa con
+    la ruta de $HOME, no con JELA_ORDEN_RAIZ: sin este doble la suite leía los state.db VIVOS
+    de leo/lumina (Studio) o, con HOME aislado o en una máquina sin el hook (la MacBook), daba
+    por sensible TODA sesión y cuatro casos salían en rojo por el entorno, no por el código.
+    `fuera` = lo que devuelve fuera_de(): set() (nada sensible), un set de ids o None."""
+    fuera = set()
+
+    @classmethod
+    def fuera_de(cls, perfil):
+        return cls.fuera if cls.fuera is None else set(cls.fuera)
+
+
 class ConCasa(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -151,9 +164,13 @@ class ConCasa(unittest.TestCase):
         cls.est = montar_casa(cls.raiz)
         cls._env = patch.dict(os.environ, {"JELA_ORDEN_RAIZ": cls.raiz})
         cls._env.start()
+        _PaseFalso.fuera = set()
+        cls._pase = patch.dict(sys.modules, {"pase_privado": _PaseFalso})
+        cls._pase.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls._pase.stop()
         cls._env.stop()
         shutil.rmtree(cls._td, ignore_errors=True)
 
@@ -215,6 +232,17 @@ class OrdenRefTests(ConCasa):
         r = self.v("session:20260924_010101_aaaa05")
         self.assertEqual((r["valida"], r["fuerza"]), (True, "media"), r)
         self.assertFalse(self.v("session:20260924_010101_aaaa06")["valida"])
+
+    def test_sesion_sensible_no_se_extrae_y_sin_motor_falla_cerrado(self):
+        sid = "20260924_010101_aaaa01"
+        try:
+            _PaseFalso.fuera = {sid}
+            self.assertFalse(self.v("session:" + sid)["valida"])
+            _PaseFalso.fuera = None  # el motor no supo: falla CERRADO
+            self.assertFalse(self.v("session:" + sid)["valida"])
+        finally:
+            _PaseFalso.fuera = set()
+        self.assertTrue(self.v("session:" + sid)["valida"])
 
     def test_fuente_no_reconocida_rebota(self):
         self.assertFalse(self.v("session:20260924_010101_aaaa08")["valida"])
