@@ -301,7 +301,14 @@ class SessionRoutingTests(unittest.TestCase):
                     return FakeProc('{"success": true, "platform_sent": true, "session_id": "sess-e2e"}\n')
                 return FakeProc("")  # jela-wake capturado, no ejecutado
 
+            # jela-wake de mentira: sin esto la prueba dependia de que ~/.local/bin/jela-wake
+            # existiera en la maquina (con HOME aislado el poller cae a `hermes -p` y la
+            # prueba salia en rojo por el entorno, no por el codigo).
+            jw = Path(td) / "jela-wake"
+            jw.write_text("#!/bin/sh\nexit 0\n")
             with patch.object(poller.C, "KEYS_FILE", keys), \
+                 patch.object(poller.shutil, "which",
+                              lambda n, *a, **k: str(jw) if n == "jela-wake" else None), \
                  patch.object(poller, "POLL_AGENTS", ["vulcanus"]), \
                  patch.object(poller.MC, "inbox", return_value={"messages": [reply]}), \
                  patch.object(poller.MC, "read", return_value={"status": "done"}), \
