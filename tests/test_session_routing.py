@@ -70,6 +70,28 @@ class SessionRoutingTests(unittest.TestCase):
         self.assertIn("jela-route:v1:opaque.sig", args[5])
         self.assertIn("jela-in-reply-to:m1", args[5])
 
+    def test_reply_a_original_ya_archivado_dice_que_ya_estaba_cerrado(self):
+        original = {"id": "m1", "from_agent": "vulcanus", "to_agent": "claude-code",
+                    "refs": [], "desde": "archivo"}
+        # el hub real contesta 404 a /read de un mensaje que ya salió del buzón
+        with patch.object(client, "peek", return_value=original), \
+             patch.object(client, "read", return_value={"error": "sin mensaje id=m1"}) as read, \
+             patch.object(client, "send", return_value={"id": "m2"}):
+            result = client.reply("m1", "claude-code", "fyi", "RE", "ok")
+        self.assertTrue(result["original_acked"], result)
+        self.assertIn("ya estaba archivado", result["original_nota"])
+        read.assert_not_called()
+
+    def test_reply_con_cierre_fallido_en_buzon_si_lo_dice(self):
+        original = {"id": "m1", "from_agent": "vulcanus", "to_agent": "claude-code",
+                    "refs": [], "desde": "buzon"}
+        with patch.object(client, "peek", return_value=original), \
+             patch.object(client, "read", return_value={"error": "hub caído"}), \
+             patch.object(client, "send", return_value={"id": "m2"}):
+            result = client.reply("m1", "claude-code", "fyi", "RE", "ok")
+        self.assertFalse(result["original_acked"])
+        self.assertIn("hub caído", result["original_nota"])
+
     def test_reply_rejects_wrong_sender(self):
         original = {"from_agent": "vulcanus", "to_agent": "claude-code", "refs": []}
         with patch.object(client, "peek", return_value=original), \

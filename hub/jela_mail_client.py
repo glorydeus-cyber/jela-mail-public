@@ -449,8 +449,18 @@ def reply(original_id, sender, mtype="fyi", subject="", body="", refs=None,
     result: dict = send(sender, original.get("from_agent", ""), mtype, subject, body,
                         inherited, attachments, urgency, continuar=continuar)
     if not result.get("error"):
-        ack = read(original_id)
-        result["original_acked"] = ack.get("status") == "done"
+        if original.get("desde") == "archivo":
+            # peek() cae al archivo: si el original ya salió del buzón, /read daría 404 y esto
+            # se leería como «no cerró el original», cuando YA ESTABA cerrado. No es un fallo.
+            result["original_acked"] = True
+            result["original_nota"] = ("el original ya estaba archivado (cerrado antes de "
+                                       "responder): no había nada que cerrar")
+        else:
+            ack = read(original_id)
+            result["original_acked"] = ack.get("status") == "done"
+            if not result["original_acked"]:
+                result["original_nota"] = ("no se pudo cerrar el original: "
+                                           + str(ack.get("error") or "el hub no lo marcó done"))
     return result
 
 
