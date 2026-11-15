@@ -74,6 +74,20 @@ class MailEnumContracts(unittest.TestCase):
         self.assertEqual(faltan, [],
                          f"buzones que el hub acepta y el MCP no declara: {faltan}")
 
+    def test_el_gate_que_describen_send_y_reply_es_el_del_hub(self):
+        """jela_mail_reply decía «a partir del salto 3» y el hub exige el motivo desde el
+        salto GATE_SALTOS_LIBRES+1 (6). La descripción de la tool ES el contrato que lee
+        el modelo: se compara con el número del hub, no con uno escrito a mano."""
+        sys.path.insert(0, str(ROOT / "hub"))
+        import jela_mail_hub as H  # noqa: E402
+        tools = {t.name: t for t in asyncio.run(mail.mcp.list_tools())}
+        salto = f"salto {H.GATE_SALTOS_LIBRES + 1} "
+        for tool in ("jela_mail_send", "jela_mail_reply"):
+            with self.subTest(tool=tool):
+                desc = " ".join((tools[tool].description or "").split())
+                self.assertIn(salto, desc)
+                self.assertNotIn("salto 3 ", desc)
+
 
 if __name__ == "__main__":
     unittest.main()

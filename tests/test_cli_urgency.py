@@ -61,5 +61,26 @@ class ReplyExponeElModo(unittest.TestCase):
         self.assertEqual(visto["to"], "gilgamesh")
 
 
+class ElGateQueSePublicaEsElDelHub(unittest.TestCase):
+    """La ayuda de --continuar decía «obligatorio a partir del salto 3» y el hub exige el
+    motivo desde el salto GATE_SALTOS_LIBRES+1 (6): un agente que leía la ayuda firmaba
+    motivos donde no hacían falta o, al revés, creía haber pasado el gate. El número se
+    lee del hub, no se escribe dos veces."""
+
+    def test_la_ayuda_de_send_y_reply_dice_el_salto_del_hub(self):
+        import subprocess
+        sys.path.insert(0, str(ROOT / "hub"))
+        import jela_mail_hub as H
+        salto = f"salto {H.GATE_SALTOS_LIBRES + 1} "
+        for sub in ("send", "reply"):
+            with self.subTest(sub=sub):
+                r = subprocess.run([sys.executable, str(ROOT / "hub" / "jela_mail_client.py"),
+                                    sub, "--help"], capture_output=True, text=True, timeout=60)
+                ayuda = " ".join(r.stdout.split())
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(salto, ayuda)
+                self.assertNotIn("salto 3 ", ayuda)
+
+
 if __name__ == "__main__":
     unittest.main()

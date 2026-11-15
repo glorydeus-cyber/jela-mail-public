@@ -165,8 +165,9 @@ def jela_mail_reply(original_id: str, sender: Remitente, subject: str, body: str
     SOLO cuando Jose la pide o el retraso es aceptable. REGLA DURA: si type es
     review-request/review-verdict, el código fuerza 'text' salvo a claude-code; y a
     claude-code SIEMPRE carta (devuelve urgency_forced:true).
-    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 3 de un hilo entre
-    agentes el hub RECHAZA la respuesta (422) salvo que `continuar` traiga un motivo
+    GATE DE CONTINUACIÓN (Jose 2026-08-31): a partir del salto 6 de un hilo entre
+    agentes (6+ marcadores jela-in-reply-to; los 5 primeros son libres) el hub RECHAZA
+    la respuesta (422) salvo que `continuar` traiga un motivo
     firmado de sustancia: 'continuar <qué> porque <qué quedó pendiente>'. Un acuse
     («recibido», «entendido», «ok», «gracias») NO pasa el gate. Si no queda trabajo
     pendiente, NO respondas: el silencio cierra el hilo. TECHO DE JOSE: pasado el
