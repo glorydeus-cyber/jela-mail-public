@@ -217,18 +217,6 @@ def _gate_continuar(motivo, saltos):
                 f"'pendiente', 'falta' o equivalente). {ayuda}")
     return None
 
-# ── visibility timeout + re-entrega acotada (SOLO ACK explícito) ─────────────
-# El PULL (/check) marca 'done' directamente (leer=leído, v2.6.1). Este bloque
-# de re-entrega queda únicamente para mensajes consumidos por vías que NO ackean
-# a 'done' (p.ej. un /read fallido a mitad o un flujo heredado que deja 'read').
-# Un mensaje CONSUMIDO (status='read') pero NO ACKED (nunca pasó a 'done') se
-# considera perdido tras VISIBILITY_TIMEOUT segundos y se re-entrega (vuelve a
-# 'unread') hasta MAX_DELIVERIES veces; luego pasa al estado terminal 'stuck'
-# para evitar reprocesamiento infinito.
-VISIBILITY_TIMEOUT = float(os.environ.get("JELA_MAIL_VISIBILITY_TIMEOUT", "900"))
-MAX_DELIVERIES = int(os.environ.get("JELA_MAIL_MAX_DELIVERIES", "2"))
-
-
 # Ventana de deduplicación de /send: un reenvío idéntico (mismo from/to/type/
 # subject/body/adjuntos) dentro de esta ventana NO crea mensaje nuevo — devuelve
 # el id ya existente ({dup:true}). Hace /send idempotente ante reintentos.
@@ -462,78 +450,6 @@ def _row_full(r, atts=None):
     return d
 
 
-def _reclaim(db, agent=None):
-    """Reclaim perezoso. DEBE llamarse DENTRO de _LOCK, antes de leer.
-
-    Mensajes 'read' con claimed_at vencido (now - claimed_at > VISIBILITY_TIMEOUT):
-      • deliveries <  MAX_DELIVERIES → vuelven a 'unread' (re-entregables).
-      • deliveries >= MAX_DELIVERIES → pasan a 'stuck' (terminal, no re-entrega).
-    Filtra por `agent` si se da (barato). Devuelve (n_reentregados, n_stuck).
-    """
-    cutoff = time.time() - VISIBILITY_TIMEOUT
-    where = "status='read' AND claimed_at IS NOT NULL AND claimed_at < ?"
-    params = [cutoff]
-    if agent:
-        where += " AND to_agent=?"
-        params.append(agent)
-    re_ids = [r["id"] for r in db.execute(
-        f"SELECT id FROM messages WHERE {where} AND deliveries < ?",
-        params + [MAX_DELIVERIES]).fetchall()]
-    stuck_rows = db.execute(
-        f"SELECT id,from_agent,to_agent,subject FROM messages "
-        f"WHERE {where} AND deliveries >= ?",
-        params + [MAX_DELIVERIES]).fetchall()
-    if re_ids:
-        db.executemany("UPDATE messages SET status='unread', claimed_at=NULL WHERE id=?",
-                       [(i,) for i in re_ids])
-        _log("reclaim", ids=re_ids)
-    if stuck_rows:
-        db.executemany("UPDATE messages SET status='stuck' WHERE id=?",
-                       [(r["id"],) for r in stuck_rows])
-        _log("stuck", ids=[r["id"] for r in stuck_rows])
-        # Dead-letter visible: avisa a Vulcanus. Jose no consume buzón del hub;
-        # lo dirigido a él entra por Obsidian/Telegram, nunca por JELA-Mail.
-        # BLINDAJE DEL AVISO (2026-07-25). Este INSERT tumbaba el hub: _reclaim marca N
-        # mensajes 'stuck' de golpe y el id sale de _mid() = reloj con %f, pero el reloj de
-        # Windows (la finca corre el hub) tiene granularidad ~15 ms → varios avisos con el
-        # MISMO id → UNIQUE constraint failed → muere el hilo del request → el cliente ve
-        # "RemoteDisconnected". El buzón de ignis (5 mensajes venciendo a la vez) quedó
-        # ILEGIBLE durante días. Tres candados: id único garantizado, dedup por refs (un
-        # aviso por atascado, no uno por pasada) y try/except — LEER UN BUZÓN NUNCA PUEDE
-        # DEPENDER DE QUE EL AVISO SE PUEDA ESCRIBIR.
-        for r in stuck_rows:
-            if r["from_agent"] == "hub" or r["to_agent"] == "jose":
-                continue
-            try:
-                ya = db.execute(
-                    "SELECT 1 FROM messages WHERE from_agent='hub' AND to_agent='vulcanus' "
-                    "AND refs LIKE ? LIMIT 1", (f'%{r["id"]}%',)).fetchone()
-                if ya:
-                    continue
-                base = _mid("hub", "vulcanus", "system")
-                nid, n = base, 1
-                while db.execute("SELECT 1 FROM messages WHERE id=? LIMIT 1",
-                                 (nid,)).fetchone():
-                    n += 1
-                    nid = f"{base}-{n}"
-                # urgency 'carta' (v2.12.2): sin ella la columna ponia 'text' y cada aviso
-                # de atasco despertaba a Vulcanus con una sesion entera; lo lee en su Fase 0.
-                db.execute("INSERT OR IGNORE INTO messages(id,from_agent,to_agent,mtype,subject,"
-                           "body,refs,sig,sig_status,created,status,urgency) "
-                           "VALUES(?,?,?,?,?,?,?,?,?,?, 'unread', 'carta')",
-                           (nid, "hub", "vulcanus", "system",
-                            f"⚠️ mensaje atascado: {r['from_agent']}→{r['to_agent']}",
-                            f"El mensaje {r['id']} (asunto: {r['subject']!r}) agotó "
-                            f"{MAX_DELIVERIES} entregas sin ACK y quedó en 'stuck'. "
-                            f"Revisar al agente '{r['to_agent']}'.",
-                            json.dumps([r["id"]]), "", "unsigned", _now()))
-            except Exception as e:  # noqa: BLE001
-                _log("stuck_alert_error", id=r["id"], error=f"{type(e).__name__}: {e}")
-    if re_ids or stuck_rows:
-        db.commit()
-    return len(re_ids), len(stuck_rows)
-
-
 class Handler(BaseHTTPRequestHandler):
     server_version = f"JELAMailHub/{VERSION}"
 
@@ -688,7 +604,6 @@ class Handler(BaseHTTPRequestHandler):
                     "el archivo no se lee por /inbox: usa GET /archivo?agent="
                     f"{agent}[&q=texto][&desde=YYYY-MM-DD]"})
             with _LOCK, _db() as db:
-                _reclaim(db, agent)
                 _sin_romper_la_lectura(_archivar, db, agent)
                 if status == "all":
                     # 'all' significa TODO EL BUZON, no todo lo que hubo nunca:
@@ -1081,7 +996,6 @@ class Handler(BaseHTTPRequestHandler):
             if not self._es_suyo_buzon(agent):
                 return self._ajeno(f"el buzón '{agent}' no es tuyo", "/check", buzon=agent)
             with _LOCK, _db() as db:
-                _reclaim(db, agent)
                 rows = db.execute("SELECT * FROM messages WHERE to_agent=? AND status='unread' "
                                   "ORDER BY created", (agent,)).fetchall()
                 ids = [r["id"] for r in rows]
@@ -1093,7 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                     # estilo SQS pensada para agentes que se caen a mitad, pero el
                     # cuerpo ya viajó en esta misma respuesta — re-entregarlo no
                     # recupera nada y solo vuelve a despertar al agente con algo que
-                    # ya vio). El visibility timeout queda SOLO para vías que no ackean.
+                    # ya vio). (La re-entrega por visibility timeout se retiró: ninguna vía deja 'read'.)
                     ahora_done = time.time()
                     db.executemany("UPDATE messages SET status='done', claimed_at=NULL, "
                                    "done_at=? WHERE id=?",
@@ -1341,7 +1255,7 @@ def _archivar(db, agent=None):
       'unread' urgency=text mas viejo que ARCHIVO_DIAS_TEXTO    (1 d)
       'unread' carta        mas viejo que ARCHIVO_DIAS_CARTA    (7 d)
 
-    'read' NO entra NUNCA: o esta en vuelo, o lo va a rescatar _reclaim. Ese es el
+    'read' NO entra NUNCA: o esta en vuelo, o es un resto heredado que nadie reclama. Ese es el
     candado que impide que esto se vuelva la cuchilla de los 900 s por otra puerta.
     Devuelve la lista de ids archivados.
     """

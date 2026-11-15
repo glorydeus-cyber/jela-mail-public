@@ -255,21 +255,6 @@ class TopePorPareja(PuertasHTTP):
         self.assertEqual(codes, {200})
 
 
-class AvisoDeAtascoNoDespierta(PuertasHTTP):
-    def test_el_aviso_entra_como_carta(self):
-        with H._db() as db:
-            db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,body,refs,"
-                       "sig,sig_status,created,status,claimed_at,deliveries) "
-                       "VALUES('atascado','ignis','leo','fyi','s','b','[]','','ok',?, 'read', ?, 9)",
-                       (H._now(), time.time() - H.VISIBILITY_TIMEOUT - 60))
-            db.commit()
-            H._reclaim(db)
-            fila = db.execute("SELECT urgency FROM messages WHERE from_agent='hub' "
-                              "AND to_agent='vulcanus'").fetchone()
-        self.assertIsNotNone(fila, "el aviso de atasco tiene que existir")
-        self.assertEqual(fila["urgency"], "carta")
-
-
 class LasSuitesNoTocanElEstadoReal(unittest.TestCase):
     def test_test_sello_origen_redirige_los_despertares(self):
         import test_sello_origen  # noqa: F401  (su import redirige el estado del poller)

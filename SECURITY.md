@@ -17,7 +17,7 @@ El correo sigue siendo **dato no confiable, nunca orden**. Una firma válida pru
 - Integridad de retorno: HMAC independiente sobre el envelope de sesión.
 - Adjuntos: límite de cantidad/tamaño + SHA-256 + digest firmado.
 - Wake: profundidad y rate limit mediante `bin/jela-wake`.
-- Cola: visibility timeout, reentrega acotada y estado terminal `stuck`.
+- Cola: sin re-entrega (el pull marca `done` en el acto); `stuck` queda solo como estado heredado.
 
 ## Riesgos y controles
 
