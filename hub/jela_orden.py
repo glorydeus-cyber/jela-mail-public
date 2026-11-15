@@ -247,33 +247,69 @@ def _sesion_claude(sid, max_horas, ahora):
                 ultimo[1], casa="claude-code", ts=ultimo[0])
 
 
+def _dirs_pase_privado():
+    """Dónde buscar `pase_privado`: PRIMERO por la ruta del Corpus (relativa a este fichero:
+    nerves/jela-mail/hub → heart/jela-heart/hooks), y de respaldo la de $HOME de siempre."""
+    aqui = os.path.dirname(os.path.abspath(__file__))
+    return [os.path.normpath(os.path.join(aqui, "..", "..", "..", "heart", "jela-heart", "hooks")),
+            os.path.join(os.path.expanduser("~"), "Developer", "JELA-Corpus", "heart",
+                         "jela-heart", "hooks")]
+
+
+def _cargar_pase_privado():
+    """(módulo, None) o (None, motivo). El motivo dice qué falta y dónde se buscó."""
+    if "pase_privado" in sys.modules:
+        return sys.modules["pase_privado"], None
+    vistos, errores = [], []
+    for d in _dirs_pase_privado():
+        if d in vistos:
+            continue
+        vistos.append(d)
+        if not os.path.isfile(os.path.join(d, "pase_privado.py")):
+            continue
+        if d not in sys.path:
+            sys.path.insert(0, d)
+        try:
+            import pase_privado
+            return pase_privado, None
+        except Exception as e:  # noqa: BLE001
+            errores.append(f"{d}: {type(e).__name__}: {e}")
+    if errores:
+        return None, "pase_privado existe pero no se pudo importar (" + "; ".join(errores) + ")"
+    return None, "no se encontró pase_privado.py en " + " ni en ".join(vistos)
+
+
 def _sesion_sensible(sid):
     """Sesión de un perfil con pase (Leo → «Leo-Privado», Lumina → «Finanzas-JELA», desde
-    2026-11-08) que tocó su carpeta o corrió en local: no se extrae. Sin motor, lo es. En una
-    máquina sin esos perfiles (la finca) no hay sesiones sensibles que cuidar."""
+    2026-11-08) que tocó su carpeta o corrió en local: no se extrae. Sin motor, lo es.
+    Devuelve (sensible, motivo): `motivo` es None salvo que falle CERRADO por falta del motor,
+    y entonces dice qué falta. En una máquina sin esos perfiles (la finca) no hay sesiones
+    sensibles que cuidar."""
     perfiles = [p for p in ("leo", "lumina")
                 if os.path.isfile(os.path.join(rutas()["hermes"], "profiles", p, "state.db"))]
     if not perfiles:
-        return False
+        return False, None
+    pp, motivo = _cargar_pase_privado()
+    if pp is None:
+        return True, f"orden rechazada (falla cerrado): {motivo}"
     try:
-        hooks = os.path.join(os.path.expanduser("~"), "Developer", "JELA-Corpus", "heart",
-                             "jela-heart", "hooks")
-        if hooks not in sys.path:
-            sys.path.insert(0, hooks)
-        import pase_privado
         for p in perfiles:
-            fuera = pase_privado.fuera_de(p)
-            if fuera is None or sid in fuera:
-                return True
-    except Exception:  # noqa: BLE001
-        return True
-    return False
+            fuera = pp.fuera_de(p)
+            if fuera is None:
+                return True, ("orden rechazada (falla cerrado): pase_privado.fuera_de("
+                              f"'{p}') no pudo decidir qué sesiones son sensibles")
+            if sid in fuera:
+                return True, None
+    except Exception as e:  # noqa: BLE001
+        return True, f"orden rechazada (falla cerrado): pase_privado falló: {type(e).__name__}: {e}"
+    return False, None
 
 
 def _sesion_hermes(sid, max_horas, ahora):
     corte = ahora - max_horas * 3600
-    if _sesion_sensible(sid):
-        return None
+    sensible, motivo = _sesion_sensible(sid)
+    if sensible:
+        return _res(False, "session", "", motivo) if motivo else None
     for db in _dbs_hermes():
         try:
             c = _conn_ro(db)
