@@ -15,9 +15,11 @@ Cada caso muere si se quita la pieza que prueba (falsable): sin sello no hay ref
 sin detector no hay sesion viva; sin la rama del poller el wake CLI vuelve a llamarse;
 con RECOVERABLE_END_REASONS vacio, agent_close vuelve a caer a la pareja.
 """
+import atexit
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,8 @@ import jela_mail_poller as poller  # noqa: E402
 # dejaba tres «despertares de aurelius» vacios. Medido: 894 de 1.026 registros eran
 # esto, y el «82 despertares de aurelius» del 22-sep salio de ahi (3 eran reales).
 _ESTADO_SUITE = tempfile.mkdtemp(prefix="jm-poller-suite-")
+# y se va al acabar: sin esto cada corrida dejaba una carpeta en el TMPDIR (jela:basura)
+atexit.register(shutil.rmtree, _ESTADO_SUITE, ignore_errors=True)
 _WAKES_REAL = poller.WAKES_DIR
 poller.WAKES_DIR = os.path.join(_ESTADO_SUITE, "wakes")
 poller.STATE = os.path.join(_ESTADO_SUITE, "poller-state.json")

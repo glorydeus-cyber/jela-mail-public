@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import atexit
 import json
 import os
 import sqlite3
+import shutil
 import sys
 import tempfile
 import threading
@@ -21,6 +23,8 @@ import jela_mail_sign as sign
 # La suite no escribe en ~/.jela-state (2026-09-22): el origin-wake dejaba cabeceras
 # vacias de «despertar vulcanus» en la carpeta real de despertares.
 _ESTADO_SUITE = tempfile.mkdtemp(prefix="jm-routing-suite-")
+# y se va al acabar: sin esto cada corrida dejaba una carpeta en el TMPDIR (jela:basura)
+atexit.register(shutil.rmtree, _ESTADO_SUITE, ignore_errors=True)
 poller.WAKES_DIR = os.path.join(_ESTADO_SUITE, "wakes")
 poller.STATE = os.path.join(_ESTADO_SUITE, "poller-state.json")
 poller.LATIDO_DIR = os.path.join(_ESTADO_SUITE, "latidos")
