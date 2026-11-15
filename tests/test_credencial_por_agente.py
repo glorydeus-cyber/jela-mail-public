@@ -196,6 +196,16 @@ class ElTokenDeLaDellSoloAbreSuBuzon(HubConCredenciales):
         c, _ = self.get(f"/attachment?id={self.ajeno}__att0", MAESTRO)
         self.assertEqual(c, 200)
 
+    def test_adjunto_ajeno_YA_ARCHIVADO_tampoco(self):
+        # /attachment cae al archivo (el adjunto se muda con su mensaje): la puerta de la
+        # credencial tiene que seguir en pie del otro lado.
+        with H._LOCK, H._db() as db:
+            H._mudar_al_archivo(db, [self.ajeno])
+        c, _ = self.get(f"/attachment?id={self.ajeno}__att0", TOKEN_CC)
+        self.assertEqual(c, 403)
+        c, d = self.get(f"/attachment?id={self.ajeno}__att0", MAESTRO)
+        self.assertEqual((c, d.get("data")), (200, "aG9sYQ=="))
+
     def test_archivo_ajeno_no(self):
         c, _ = self.get("/archivo?agent=leo", TOKEN_CC)
         self.assertEqual(c, 403)

@@ -415,6 +415,20 @@ def _fila_mensaje(db, mid):
         db.execute("DETACH DATABASE arch")
 
 
+def _fila_adjunto_archivado(db, aid):
+    """Un adjunto por id en la base del ARCHIVO (None si no está o el archivo no abre)."""
+    try:
+        db.execute("ATTACH DATABASE ? AS arch", (C.ARCHIVO_DB,))
+    except sqlite3.Error:
+        return None
+    try:
+        _esquema_archivo(db)
+        return db.execute("SELECT id,msg_id,name,mime,size,sha256,data "
+                          "FROM arch.attachments WHERE id=?", (aid,)).fetchone()
+    finally:
+        db.execute("DETACH DATABASE arch")
+
+
 def _row_full(r, atts=None):
     d = _row_meta(r)
     d["body"] = r["body"]
@@ -687,6 +701,11 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK, _db() as db:
                 r = db.execute("SELECT id,msg_id,name,mime,size,sha256,data "
                                "FROM attachments WHERE id=?", (aid,)).fetchone()
+                if r is None:
+                    # CAE AL ARCHIVO, igual que GET /message: el adjunto se muda con su
+                    # mensaje pasada la gracia, y el agente que hizo /check tiene su id
+                    # en la mano. Seguir ese id no es pescar en el archivo.
+                    r = _fila_adjunto_archivado(db, aid)
                 dueno = (_fila_mensaje(db, r["msg_id"])
                          if r is not None and self._cred_agente() else None)
             if not r:

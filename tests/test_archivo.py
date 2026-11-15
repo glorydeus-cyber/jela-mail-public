@@ -388,6 +388,30 @@ class PuertasHTTP(ArchivoBase):
         self.assertEqual(d["from_agent"], "ignis")
         self.assertEqual(d["to_agent"], "aurelius")
 
+    def test_el_adjunto_de_un_mensaje_YA_ARCHIVADO_se_sigue_bajando(self):
+        # /check entrega la METADATA del adjunto (su id) y el bajarlo es otra llamada.
+        # Pasada la gracia el mensaje y su adjunto se mudan al archivo: si /attachment
+        # solo mirara el buzon, el id que el agente tiene en la mano daria 404 — el
+        # mismo hueco que /message ya cubre para reply().
+        import base64
+        with H._db() as db:
+            _insertar(db, "con-pdf", created=_hace(90))
+            db.execute("INSERT INTO attachments(id,msg_id,name,mime,size,sha256,data) "
+                       "VALUES(?,?,?,?,?,?,?)",
+                       ("con-pdf__att0", "con-pdf", "x.txt", "text/plain", 4, "abc", b"hola"))
+            H._archivar(db)
+        self.assertEqual(self.en_el_buzon(), set())
+        code, d = self._get("/message?id=con-pdf")
+        self.assertEqual((code, [a["id"] for a in d["attachments"]]), (200, ["con-pdf__att0"]))
+        code, d = self._get("/attachment?id=con-pdf__att0")
+        self.assertEqual(code, 200, d)
+        self.assertEqual(base64.b64decode(d["data"]), b"hola")
+        self.assertEqual(d["msg_id"], "con-pdf")
+
+    def test_un_adjunto_que_no_existe_sigue_dando_404(self):
+        code, d = self._get("/attachment?id=no-existe__att0")
+        self.assertEqual(code, 404)
+
     def test_un_id_que_no_existe_sigue_dando_404(self):
         code, d = self._get("/message?id=no-existe-en-ningun-lado")
         self.assertEqual(code, 404)
