@@ -255,6 +255,40 @@ class TopePorPareja(PuertasHTTP):
         self.assertEqual(codes, {200})
 
 
+class IdDelMensajeUnico(PuertasHTTP):
+    """El id se calcula DENTRO del candado y no se repite aunque el reloj dé el mismo valor
+    (reloj grueso de Windows, o dos envíos en el mismo microsegundo)."""
+
+    def _enviar_id(self, cuerpo, frm="gilgamesh"):
+        try:
+            return TopePorPareja._enviar(self, frm, "vulcanus", cuerpo)
+        except Exception as e:  # noqa: BLE001  (hub sin respuesta = fallo del envío)
+            return 599, {"error": f"{type(e).__name__}: {e}"}
+
+    def test_reloj_congelado_seguido_no_repite_id(self):
+        with patch.object(H, "_mid", lambda f, t, m: f"FIJO__{f}__to-{t}__{m}"):
+            res = [self._enviar_id(f"cuerpo distinto {i}") for i in range(4)]
+        self.assertEqual([c for c, _ in res], [200] * 4, res)
+        self.assertEqual(len({d["id"] for _, d in res}), 4, res)
+
+    def test_envios_a_la_vez_no_repiten_id(self):
+        import threading
+        res, hilos = [], []
+        barrera = threading.Barrier(6)
+
+        def envio(i):
+            barrera.wait()
+            res.append(self._enviar_id(f"a la vez {i}"))
+        with patch.object(H, "_mid", lambda f, t, m: f"FIJO__{f}__to-{t}__{m}"):
+            for i in range(6):
+                hilos.append(threading.Thread(target=envio, args=(i,)))
+                hilos[-1].start()
+            for h in hilos:
+                h.join(30)
+        self.assertEqual(sorted(c for c, _ in res), [200] * 6, res)
+        self.assertEqual(len({d["id"] for _, d in res}), 6, res)
+
+
 class LasSuitesNoTocanElEstadoReal(unittest.TestCase):
     def test_test_sello_origen_redirige_los_despertares(self):
         import test_sello_origen  # noqa: F401  (su import redirige el estado del poller)

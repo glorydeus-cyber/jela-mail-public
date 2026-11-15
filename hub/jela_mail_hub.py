@@ -361,6 +361,18 @@ def _mid(frm, to, mtype):
     return f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}__{frm}__to-{to}__{mtype}"
 
 
+def _mid_unico(db, frm, to, mtype):
+    """Id nuevo que NO existe en el buzón. DEBE llamarse DENTRO de _LOCK: así la comprobación
+    y el INSERT son una sola sección crítica. Con un reloj grueso (Windows, ~15 ms) o dos envíos
+    en el mismo microsegundo, _mid() solo repetiría el id y el INSERT reventaría (PRIMARY KEY)."""
+    base = _mid(frm, to, mtype)
+    nid, n = base, 1
+    while db.execute("SELECT 1 FROM messages WHERE id=? LIMIT 1", (nid,)).fetchone():
+        n += 1
+        nid = f"{base}-{n}"
+    return nid
+
+
 def _row_meta(r):
     d = {k: r[k] for k in ("id", "from_agent", "to_agent", "mtype", "subject",
                            "created", "status", "sig_status", "urgency", "context",
@@ -923,7 +935,6 @@ class Handler(BaseHTTPRequestHandler):
                 (frm, to, msg["type"], msg["subject"], msg["body"],
                  msg["att_digest"] or "", refs_digest, urgency,
                  continuar)).encode("utf-8")).hexdigest()
-            mid = _mid(frm, to, msg["type"])
             with _LOCK, _db() as db:
                 # idempotencia: reenvío idéntico dentro de la ventana → mismo id
                 cutoff = (datetime.datetime.now()
@@ -963,6 +974,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("INSERT INTO pareja_envios(frm,to_agent,ts) VALUES(?,?,?)",
                                (frm, to, ahora_ts))
                     db.execute("DELETE FROM pareja_envios WHERE ts<?", (ahora_ts - 86400,))
+                mid = _mid_unico(db, frm, to, msg["type"])
                 db.execute("INSERT INTO messages(id,from_agent,to_agent,mtype,subject,"
                            "body,refs,sig,sig_status,created,status,dedup,urgency,context,"
                            "continuar) VALUES(?,?,?,?,?,?,?,?,?,?, 'unread',?,?,?,?)",
