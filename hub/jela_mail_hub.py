@@ -581,6 +581,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._respondido = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -588,16 +589,51 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _body(self):
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if not n:
+        """El cuerpo JSON como dict. Lo que no es un OBJETO JSON (una lista, un número, JSON
+        roto) se trata como cuerpo vacío: la ruta responde 400 con lo que falta, en vez de
+        reventar en `b.get` y cortar la conexión sin respuesta."""
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return {}
+        if n <= 0:
             return {}
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
-        except Exception:
+            d = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:  # noqa: BLE001 — JSON roto = cuerpo vacío (400 aguas abajo)
             return {}
+        return d if isinstance(d, dict) else {}
+
+    def _sin_cortar(self, fn):
+        """UNA PETICIÓN RARA NO CORTA LA CONEXIÓN EN SILENCIO (revisión 2026-11-15).
+
+        Medido en 2.15.0: /send con cuerpo `[]`, /ack con `ids: 5` o un adjunto que no es
+        objeto lanzaban dentro del handler; el hilo moría y el cliente veía
+        `RemoteDisconnected`, sin código ni motivo, y el hub no dejaba línea en su log
+        JSONL. Aquí el fallo queda en el log (`error_interno`) y, si aún no se respondió,
+        sale un 500 con el motivo. No traga nada: lo registra y lo devuelve."""
+        self._respondido = False
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            _log("error_interno", ruta=urlparse(self.path).path, metodo=self.command,
+                 error=f"{type(e).__name__}: {e}")
+            if not self._respondido:
+                try:
+                    self._json(500, {"error": f"error interno del hub: {type(e).__name__}: {e}",
+                                     "ruta": urlparse(self.path).path})
+                except Exception:  # noqa: BLE001 — el cliente ya se fue: no hay a quién decírselo
+                    pass
+            return None
 
     # ── GET ────────────────────────────────────────────────────────────────
     def do_GET(self):
+        return self._sin_cortar(self._do_get)
+
+    def do_POST(self):
+        return self._sin_cortar(self._do_post)
+
+    def _do_get(self):
         u = urlparse(self.path)
         if u.path == "/health":
             with _LOCK, _db() as db:
@@ -758,7 +794,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "ruta desconocida"})
 
     # ── POST ───────────────────────────────────────────────────────────────
-    def do_POST(self):
+    def _do_post(self):
         u = urlparse(self.path)
         if not self._gate():
             return
@@ -843,6 +879,8 @@ class Handler(BaseHTTPRequestHandler):
             cap = int(C.MAX_ATTACH_MB * 1024 * 1024)
             atts = []
             for a in raw_atts:
+                if not isinstance(a, dict):
+                    return self._json(400, {"error": "cada adjunto es un objeto {name,mime,data}"})
                 name = str(a.get("name") or "").strip()
                 if not name:
                     return self._json(400, {"error": "adjunto sin name"})
@@ -1161,6 +1199,8 @@ class Handler(BaseHTTPRequestHandler):
             # mensajes 'read' (o 'unread' re-entregados) para que no se re-entreguen.
             # Body: {ids:[...]}  y/o  {agent:"x"} (todos sus 'read'/'unread').
             ids = b.get("ids") or []
+            if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+                return self._json(400, {"error": "ids debe ser lista de strings"})
             agent = (b.get("agent") or "").lower()
             if not ids and not agent:
                 return self._json(400, {"error": "falta ids o agent"})
