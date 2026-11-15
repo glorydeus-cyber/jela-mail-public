@@ -140,5 +140,18 @@ class NoDespertarAUnFrenado(Base):
         self.assertEqual(len(self.despertares), 1)
 
 
+class ElPromptDelDespertarDiceLaVerdad(unittest.TestCase):
+    """El prompt de cada despertar pedía cerrar todo con `read --id` «o la cola te lo
+    re-entrega y avisa de atasco». Desde 2.6.1 /check marca 'done' y nada se re-entrega;
+    pasada la gracia el mensaje está en el archivo y ese `read` da 404."""
+
+    def test_no_amenaza_con_una_reentrega_que_ya_no_existe(self):
+        prompt = poller._wake_cmd("vulcanus", 1, ["m-1"])[-1]
+        self.assertIn("check", prompt)
+        self.assertNotIn("re-entrega", prompt)
+        self.assertNotIn("atasco", prompt)
+        self.assertNotIn("CIERRA CADA mensaje", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

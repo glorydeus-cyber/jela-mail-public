@@ -204,13 +204,13 @@ def _wake_cmd(agent, n, ids=None):
         f"`jela_mail_reply(original_id=<id>, sender={agent}, ...)` (o CLI "
         f"`python3 {CLIENT} reply --id <id> --from {agent} ...`): reply hereda "
         f"destino y ruta; nunca reconstruyas `to`/refs ni uses send para una respuesta. "
-        # ACK OBLIGATORIO (2026-07-25): sin esto la cola re-entrega el mensaje 2 veces y
-        # lo deja en 'stuck', lo que genera un aviso de atasco al buzon de Jose. Medido:
-        # 20 mensajes 'stuck' acumulados para ignis y avisos repetidos a Jose, solo porque
-        # este prompt automatico no pedia el ACK que la skill jela-mail si documenta.
-        f"CIERRA CADA mensaje que proceses con `python3 {CLIENT} read --id <id>` (ACK a "
-        f"'done'), tambien los informativos que no requieren respuesta. Si no lo haces, "
-        f"la cola te lo re-entrega y acaba molestando a Jose con un aviso de atasco."
+        # EL ACK YA LO HACE check (v2.6.1, leer = leido). El texto viejo de 2026-07-25 pedia
+        # cerrar cada mensaje con `read --id` «o la cola te lo re-entrega y avisa de atasco»:
+        # desde 2.6.1 /check marca 'done' en el acto y nada se re-entrega, y pasada la gracia
+        # de 120 s el mensaje ya vive en el archivo y `read --id` da 404 (revision 2026-11-15).
+        f"`check` YA los marca leidos (done): no hace falta cerrarlos con read. Solo si "
+        f"los miraste sin consumir (inbox --full / peek), cierralos con "
+        f"`python3 {CLIENT} read --id <id>`."
     )
     jw = shutil.which("jela-wake") or os.path.expanduser("~/.local/bin/jela-wake")
     if os.path.exists(jw):
