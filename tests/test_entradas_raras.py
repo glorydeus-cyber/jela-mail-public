@@ -104,5 +104,35 @@ class ElTopeDelArchivo(HubLocal):
                 self.assertEqual(d["archivados_total"], 505)
 
 
+class LaRedDelTailnet(unittest.TestCase):
+    """La allowlist dice «localhost + rango CGNAT de Tailscale (100.64.0.0/10)» y miraba solo
+    el prefijo «100.»: 100.0.0.0/8 entero, que fuera de 100.64/10 son IPs PÚBLICAS."""
+
+    def test_solo_el_rango_cgnat_de_tailscale(self):
+        dentro = ("127.0.0.1", "::1", "100.64.0.1", "100.64.0.10", "100.64.0.11",
+                  "100.127.255.254")
+        fuera = ("100.1.2.3", "100.63.255.255", "100.128.0.1", "100.200.10.10", "10.0.0.5",
+                 "8.8.8.8", "100.basura")
+        for ip in dentro:
+            with self.subTest(ip=ip):
+                self.assertTrue(H._ip_permitida(ip))
+        for ip in fuera:
+            with self.subTest(ip=ip):
+                self.assertFalse(H._ip_permitida(ip))
+
+    def test_la_puerta_del_hub_usa_esa_regla(self):
+        token = getattr(H, "TOKEN", None)
+        H.TOKEN = "tok"
+        try:
+            for ip, esperado in (("100.1.2.3", (False, [403])), ("100.64.0.1", (True, []))):
+                with self.subTest(ip=ip):
+                    h = H.Handler.__new__(H.Handler)
+                    h.client_address, h.headers, codigos = (ip, 1), {"X-JELA-Token": "tok"}, []
+                    h._json = lambda c, o, codigos=codigos: codigos.append(c)
+                    self.assertEqual((h._gate(), codigos), esperado)
+        finally:
+            H.TOKEN = token
+
+
 if __name__ == "__main__":
     unittest.main()

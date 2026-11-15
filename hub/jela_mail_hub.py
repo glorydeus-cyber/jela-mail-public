@@ -54,7 +54,7 @@ Rutas:
 
 Uso:  python jela_mail_hub.py            (bind/puerto desde jela_mail_config)
 """
-import json, os, sqlite3, sys, datetime, threading, base64, hashlib, hmac, time
+import json, os, sqlite3, sys, datetime, threading, base64, hashlib, hmac, time, ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -415,6 +415,25 @@ def _fila_mensaje(db, mid):
         db.execute("DETACH DATABASE arch")
 
 
+_CGNAT_TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _ip_permitida(ip):
+    """Allowlist de red: un prefijo de C.TAILNET_PREFIXES y, si es «100.», DENTRO de
+    100.64.0.0/10 (el rango de Tailscale). Solo el prefijo dejaba pasar 100.0.0.0/8 entero,
+    que fuera de 100.64/10 son IPs públicas (revisión 2026-11-15). El token sigue mandando:
+    esto solo deja de abrir la puerta de red a quien no está en el tailnet."""
+    ip = str(ip or "")
+    if not any(ip.startswith(p) for p in C.TAILNET_PREFIXES):
+        return False
+    if ip.startswith("100."):
+        try:
+            return ipaddress.ip_address(ip) in _CGNAT_TAILSCALE
+        except ValueError:
+            return False
+    return True
+
+
 def _fila_adjunto_archivado(db, aid):
     """Un adjunto por id en la base del ARCHIVO (None si no está o el archivo no abre)."""
     try:
@@ -530,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
         el hub, las máquinas de Jose); dict = credencial POR AGENTE (solo lo suyo)."""
         self._cred = None
         ip = self._client_ip()
-        if not any(ip.startswith(p) for p in C.TAILNET_PREFIXES):
+        if not _ip_permitida(ip):
             self._json(403, {"error": f"IP fuera de tailnet: {ip}"}); return False
         dado = self.headers.get("X-JELA-Token", "")
         if dado and hmac.compare_digest(dado.encode("utf-8"), str(TOKEN).encode("utf-8")):
