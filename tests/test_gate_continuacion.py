@@ -44,8 +44,14 @@ def _llave_jose():
 MOTIVO_OK = "continuar el casting de voz porque quedó pendiente elegir la voz final"
 
 
-def _saltos(n):
-    return [f"jela-in-reply-to:msg-{i}" for i in range(n)]
+# La raíz de estos hilos la abre jose: así se prueba el gate de siempre (5 libres, techo 9).
+# Los hilos que abren los agentes solos tienen su propia suite abajo (FugaCorreoHTTPTests).
+RAIZ_JOSE = "20260101-000000-000000__jose__to-gilgamesh__task"
+RAIZ_AGENTE = "20260101-000000-000001__lumina__to-vulcanus__consult"
+
+
+def _saltos(n, raiz=RAIZ_JOSE):
+    return [f"jela-in-reply-to:{raiz}"] + [f"jela-in-reply-to:msg-{i}" for i in range(1, n)] if n else []
 
 
 class GateContinuarUnitTests(unittest.TestCase):
@@ -124,7 +130,7 @@ class GateContinuarHTTPTests(unittest.TestCase):
             return e.code, json.loads(e.read().decode("utf-8"))
 
     def _msg(self, body, refs=None, frm="gilgamesh", to="vulcanus", **extra):
-        m = {"from": frm, "to": to, "type": "fyi", "subject": "hilo de prueba",
+        m = {"from": frm, "to": to, "type": extra.pop("type", "task"), "subject": "hilo de prueba",
              "body": body, "refs": refs or []}
         m.update(extra)
         return m
@@ -154,7 +160,7 @@ class GateContinuarHTTPTests(unittest.TestCase):
 
     def test_jose_exento_del_gate_incluso_sobre_el_techo(self):
         m = self._msg("orden de jose en hilo hondo", _saltos(12), frm="jose", to="gilgamesh")
-        canon = {"from": "jose", "to": "gilgamesh", "type": "fyi", "subject": m["subject"],
+        canon = {"from": "jose", "to": "gilgamesh", "type": "task", "subject": m["subject"],
                  "body": m["body"]}
         m["sig"] = sign._firmar_rsa(_llave_jose(), "mail", {"canonical": sign.canonical(canon)})
         code, r = self._send(m)
@@ -203,7 +209,7 @@ class GateContinuarHTTPTests(unittest.TestCase):
 
     def test_aprobacion_de_jose_extiende_el_MISMO_hilo(self):
         # 1. nace el hilo (raíz real en el buzón)
-        code, raiz = self._send(self._msg("raíz del hilo aprobado"))
+        code, raiz = self._send(self._msg("raíz del hilo aprobado", frm="claude-code"))
         self.assertEqual(code, 200)
         rid = raiz["id"]
         refs_hilo = [f"jela-in-reply-to:{rid}"] + _saltos(9)  # 10 saltos, raíz = rid
@@ -240,7 +246,7 @@ class GateContinuarHTTPTests(unittest.TestCase):
     def test_motivo_firmado_ok_y_manipulado_BAD(self):
         keys = hub.C.KEYS_FILE
         key = sign.ensure_key(keys, "gilgamesh")
-        base = {"from": "gilgamesh", "to": "vulcanus", "type": "fyi",
+        base = {"from": "gilgamesh", "to": "vulcanus", "type": "task",
                 "subject": "firma", "body": "cuerpo firmado con motivo",
                 "continuar": MOTIVO_OK}
         firmado = dict(self._msg(base["body"], _saltos(6), subject="firma"),
@@ -256,6 +262,58 @@ class GateContinuarHTTPTests(unittest.TestCase):
         code, r = self._send(manipulado)
         self.assertEqual((code, r.get("sig_status")), (200, "BAD"))
 
+
+
+class FugaCorreoHTTPTests(unittest.TestCase):
+    """Fuga del correo (Jose 2026-12-02): fyi entre agentes y respuestas en hilos que
+    abrieron los agentes solos llegan como carta; ese hilo tiene 2 respuestas libres.
+    Usa el mismo hub temporal que GateContinuarHTTPTests, sin heredar sus tests."""
+
+    setUpClass = classmethod(GateContinuarHTTPTests.setUpClass.__func__)
+    tearDownClass = classmethod(GateContinuarHTTPTests.tearDownClass.__func__)
+    _send = GateContinuarHTTPTests._send
+    _msg = GateContinuarHTTPTests._msg
+
+    def test_fyi_entre_agentes_llega_como_carta(self):
+        code, r = self._send(self._msg("ya copié la skill", frm="vulcanus", to="lumina",
+                                       type="fyi", urgency="text"))
+        self.assertEqual((code, r.get("urgency"), r.get("urgency_forced")), (200, "carta", True))
+
+    def test_consulta_nueva_entre_agentes_sigue_despertando(self):
+        code, r = self._send(self._msg("tu parte es la memoria", frm="lumina", to="aurelius",
+                                       type="consult", urgency="text"))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+
+    def test_respuesta_en_hilo_de_agentes_llega_como_carta(self):
+        code, r = self._send(self._msg("mi veredicto", _saltos(1, RAIZ_AGENTE),
+                                       frm="aurelius", to="lumina", type="review-verdict",
+                                       urgency="text"))
+        self.assertEqual((code, r.get("urgency")), (200, "carta"))
+
+    def test_hilo_de_agentes_tiene_2_libres(self):
+        code, r = self._send(self._msg("segunda respuesta", _saltos(2, RAIZ_AGENTE),
+                                       frm="lumina", to="aurelius", type="consult"))
+        self.assertEqual(code, 200)
+        code, r = self._send(self._msg("tercera sin motivo", _saltos(3, RAIZ_AGENTE),
+                                       frm="aurelius", to="lumina", type="consult"))
+        self.assertEqual((code, r.get("gate")), (422, "continuacion"))
+        self.assertIn("libres: 2", r.get("error", ""))
+
+    def test_hilo_de_jose_conserva_5_libres_y_despierta(self):
+        code, r = self._send(self._msg("quinta en hilo de jose", _saltos(5),
+                                       frm="vulcanus", to="leo", type="consult"))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+
+    def test_encargo_de_claude_code_no_se_toca(self):
+        code, r = self._send(self._msg("encargo con orden de jose", frm="claude-code",
+                                       to="vulcanus", type="fyi", urgency="text"))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
+
+    def test_interruptor_apaga_la_regla(self):
+        with patch.object(hub, "RESPUESTA_CARTA", False):
+            code, r = self._send(self._msg("aviso con la regla apagada", frm="vulcanus",
+                                           to="lumina", type="fyi", urgency="text"))
+        self.assertEqual((code, r.get("urgency")), (200, "text"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

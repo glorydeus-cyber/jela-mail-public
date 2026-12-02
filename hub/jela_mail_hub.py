@@ -136,6 +136,32 @@ FUENTES = _sha_fuentes()
 # sustituye al gate de continuacion, se suma a el.
 GATE_TOPE_PAREJA_HORA = int(os.environ.get("JELA_MAIL_TOPE_PAREJA_HORA", "20"))
 GATE_SALTOS_LIBRES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES", "5"))
+# ── fuga del correo entre agentes (Jose 2026-12-02, «Sí, ponla») ─────────────────────
+# Medido del 29-nov al 2-dic: ~1,190 peticiones de nube (25 % de la semana) en sesiones
+# que un correo de agente despertó. Dos formas: un ping-pong de avisos («copiada»,
+# «verificado», «hecho»: 10 correos en 40 min, ~230 peticiones) y un comité de 4 agentes
+# que se contestaron veredictos en 10 min (~350). Cada despertar cuesta 40–140 peticiones.
+# Tres reglas, en el hub:
+#   1. type='fyi' entre agentes es SIEMPRE carta (se lee en la próxima sesión, no despierta).
+#   2. la RESPUESTA (saltos >= 1) en un hilo que no abrió jose ni claude-code es carta:
+#      quien preguntó la lee en su próxima sesión o con jela_mail_inbox si sigue viva.
+#   3. ese mismo hilo tiene GATE_SALTOS_LIBRES_AGENTES respuestas libres (no 5).
+# LISTA NEGATIVA: no toca lo que envían jose ni claude-code (sus encargos llevan la orden de
+# Jose y no se tocan, Jose 2026-12-02); no toca el PRIMER mensaje de un hilo que no
+# sea fyi (una consulta, un encargo o una reparación sí despiertan); no toca los hilos que
+# abrió jose o claude-code (encargos con orden de Jose: ahí la respuesta sigue su modo); no
+# borra ni retiene nada (la carta llega igual). Interruptor: JELA_MAIL_RESPUESTA_CARTA=0
+# apaga 1 y 2; JELA_MAIL_GATE_SALTOS_LIBRES_AGENTES=5 devuelve el margen viejo.
+RESPUESTA_CARTA = os.environ.get("JELA_MAIL_RESPUESTA_CARTA", "1") != "0"
+GATE_SALTOS_LIBRES_AGENTES = int(os.environ.get("JELA_MAIL_GATE_SALTOS_LIBRES_AGENTES", "2"))
+_RAICES_DE_JOSE = ("jose", "claude-code")
+
+
+def _remitente_raiz(root):
+    """Quién abrió el hilo, leído del id de la raíz (`<ts>__<from>__to-<to>__<type>`).
+    '' si el id no trae esa forma: en la duda, el hilo NO cuenta como de Jose."""
+    partes = (root or "").split("__")
+    return partes[1] if len(partes) >= 3 else ""
 GATE_TECHO_JOSE = int(os.environ.get("JELA_MAIL_GATE_TECHO_JOSE", "9"))
 GATE_RONDAS_POR_APROBACION = int(os.environ.get("JELA_MAIL_GATE_RONDAS_POR_APROBACION", "9"))
 APROBAR_VENTANA_S = 900
@@ -194,7 +220,7 @@ _GATE_SALIDA = (
 )
 
 
-def _gate_continuar(motivo, saltos):
+def _gate_continuar(motivo, saltos, libres=None):
     """Veredicto del gate de continuación. None = pasa; str = error que se
     devuelve al remitente (422). El mensaje de error ES el camino correcto:
     explica la medida, el porqué (anti-eco), cómo seguir — y que parar sin
@@ -202,7 +228,7 @@ def _gate_continuar(motivo, saltos):
     m = (motivo or "").strip()
     ayuda = (
         f"{_GATE_QUE_ES}Este hilo lleva {saltos} respuestas encadenadas "
-        f"(libres: {GATE_SALTOS_LIBRES}). {_GATE_SALIDA}"
+        f"(libres: {GATE_SALTOS_LIBRES if libres is None else libres}). {_GATE_SALIDA}"
     )
     if not m:
         return f"gate de continuación: falta el motivo. {ayuda}"
@@ -800,7 +826,7 @@ class Handler(BaseHTTPRequestHandler):
             # cron sin modelo). SIEMPRE carta: lo fuerza el hub, no el remitente, porque un
             # sensor que olvida el campo caia al default 'text' y despertaba al modelo con la
             # sesion entera (backstop de la finca, 7 despertares en 7 dias). Lista negativa:
-            # no toca las conversaciones entre agentes ni review-request/review-verdict. ──
+            # no toca review-request/review-verdict; la regla de la fuga del correo (2026-12-02) va aparte. ──
             urgency_forced = False
             if str(b.get("type") or "").strip().lower() == "aviso" and urgency != "carta":
                 urgency = "carta"
@@ -859,6 +885,17 @@ class Handler(BaseHTTPRequestHandler):
             continuar = (b.get("continuar") or "").strip()
             if continuar:
                 msg["continuar"] = continuar  # entra a la firma (canonical v2.8.0)
+            # ── fuga del correo (Jose 2026-12-02): ver RESPUESTA_CARTA arriba ──
+            root_hilo = _hilo_root(refs)
+            hilo_de_jose = saltos == 0 or _remitente_raiz(root_hilo) in _RAICES_DE_JOSE
+            libres = GATE_SALTOS_LIBRES if hilo_de_jose else GATE_SALTOS_LIBRES_AGENTES
+            if RESPUESTA_CARTA and frm not in _RAICES_DE_JOSE and urgency == "text":
+                es_fyi = str(b.get("type") or "fyi").strip().lower() == "fyi"
+                if es_fyi or not hilo_de_jose:
+                    urgency = "carta"
+                    urgency_forced = True
+                    _log("fuga_correo_carta", frm=frm, to=to, saltos=saltos,
+                         motivo="fyi" if es_fyi else "respuesta_entre_agentes")
             # ── «from jose» SOLO con la firma de Jose (puerta 1, auditoría 2026-09-23) ──
             # Jose está exento del gate de continuación y del tope por pareja (un humano no
             # hace eco). Antes bastaba ESCRIBIR from=jose — sin firma, o con la llave vieja del
@@ -875,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                         "nombre>). Si es una orden de Jose, el cliente la firma citando su prueba: "
                         "jela_mail_client.py send --from jose --orden-ref telegram:<id> …"),
                         "gate": "firma_jose", "sig_status": estado_jose})
-            if saltos > GATE_SALTOS_LIBRES and frm != "jose":
+            if saltos > libres and frm != "jose":
                 # techo de Jose PRIMERO: pasado el techo ni el mejor motivo
                 # sostiene el hilo — hace falta la aprobación del humano. Cada
                 # aprobación registrada (/aprobar, tras su OK por Telegram)
@@ -910,7 +947,7 @@ class Handler(BaseHTTPRequestHandler):
                             "acuse."),
                             "gate": "continuacion", "techo": True,
                             "saltos": saltos, "root": root})
-                veredicto = _gate_continuar(continuar, saltos)
+                veredicto = _gate_continuar(continuar, saltos, libres)
                 if veredicto:
                     _log("gate_continuacion", frm=frm, to=to, saltos=saltos,
                          motivo=continuar[:80], rechazo=True)

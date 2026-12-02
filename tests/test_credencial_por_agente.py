@@ -96,7 +96,7 @@ class HubConCredenciales(unittest.TestCase):
 
     def enviar(self, frm, to, token, body="hola", urgency="text", firmar_con=None,
                attachments=None):
-        msg = {"from": frm, "to": to, "type": "fyi", "subject": "s", "body": body}
+        msg = {"from": frm, "to": to, "type": "task", "subject": "s", "body": body}  # fyi entre agentes = carta (2026-12-02)
         atts = attachments or []
         msg["att_digest"] = S.attach_digest(
             [{"name": a["name"], "sha256": a["sha256"]} for a in atts])
@@ -126,7 +126,7 @@ class ElTokenCompartidoSigueIgual(HubConCredenciales):
         self.assertEqual(c, 200)
 
     def test_maestro_escribe_sin_firma_como_antes(self):
-        c, r = self.post("/send", {"from": "leo", "to": "vulcanus", "type": "fyi",
+        c, r = self.post("/send", {"from": "leo", "to": "vulcanus", "type": "task",
                                    "subject": "s", "body": "sin firma"}, MAESTRO)
         self.assertEqual(c, 200)
         self.assertEqual(r["sig_status"], "unsigned")
