@@ -285,8 +285,11 @@ def _sesion_sensible(sid):
     Devuelve (sensible, motivo): `motivo` es None salvo que falle CERRADO por falta del motor,
     y entonces dice qué falta. En una máquina sin esos perfiles (la finca) no hay sesiones
     sensibles que cuidar."""
-    perfiles = [p for p in ("leo", "lumina")
+    # 2026-12-07: todos los perfiles vigilados (un 8.Privado compartido marca la sesión de cualquiera).
+    perfiles = [p for p in ("leo", "lumina", "aurelius", "gilgamesh")
                 if os.path.isfile(os.path.join(rutas()["hermes"], "profiles", p, "state.db"))]
+    if os.path.isfile(os.path.join(rutas()["hermes"], "state.db")):
+        perfiles.append("vulcanus")
     if not perfiles:
         return False, None
     pp, motivo = _cargar_pase_privado()
