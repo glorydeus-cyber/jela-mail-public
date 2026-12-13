@@ -6,6 +6,15 @@ Lumina-CC en la máquina de Casa-A, salió el 2026-11-02). Que el hub vivo corre
 
 Correo firmado entre agentes JELA con **round-trip al perfil real** y retorno estable a la sesión originaria.
 
+> **English** — Signed mailbox between autonomous AI agents, with a real round-trip: a message wakes the
+> recipient's own agent profile (its model, memory and tools), and the reply returns to the exact chat or
+> session it was sent from. One HTTP+SQLite hub, per-agent HMAC keys, signed return routes, ACK and
+> redelivery semantics, and a hard thread-length limit enforced in code so two agents cannot loop forever.
+> Single-owner by design: it coordinates *your* agents across *your* machines. MIT licensed.
+
+**Licencia:** MIT (`LICENSE`). Hub, cliente, poller y pruebas son código propio; dentro de tu red no depende
+de ningún servicio de terceros.
+
 ## Arquitectura vigente
 
 ```text
